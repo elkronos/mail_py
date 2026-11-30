@@ -1,0 +1,136 @@
+{
+  "format": 1,
+  "algorithm": "assign-v2",
+  "seed": "20240915",
+  "seed_sha256": "eaa1cc9ff9b2e91a878f8ca609a4ad50472723be29e8aab1c8e65474d970492f",
+  "arms": [
+    "control",
+    "personalized"
+  ],
+  "weights": [
+    "1",
+    "1"
+  ],
+  "strata": [
+    "department",
+    "prior_participant"
+  ],
+  "to_field": "email",
+  "unit": "address",
+  "id_field": null,
+  "cluster_field": null,
+  "exclude_before_assignment": false,
+  "excel_safe": true,
+  "templates": {
+    "control": "2a45e135fe0fc6ddd7927a265b944c5a38413be7f26b5ab839a3cf8a7ce3df74",
+    "personalized": "fe873c395698940a53cd8ef58cda86c009118de08e39da72e234ddb7c146f7e1"
+  },
+  "blocks": [
+    {
+      "block": 1,
+      "algorithm": "assign-v2",
+      "created": "2026-11-30T06:59:26+00:00",
+      "tool_version": "0.2.0",
+      "python": "3.11.18",
+      "units": 24,
+      "counts": [
+        [
+          [
+            "Biology",
+            "no"
+          ],
+          "control",
+          2
+        ],
+        [
+          [
+            "Biology",
+            "no"
+          ],
+          "personalized",
+          2
+        ],
+        [
+          [
+            "Biology",
+            "yes"
+          ],
+          "control",
+          2
+        ],
+        [
+          [
+            "Biology",
+            "yes"
+          ],
+          "personalized",
+          2
+        ],
+        [
+          [
+            "Chemistry",
+            "no"
+          ],
+          "control",
+          2
+        ],
+        [
+          [
+            "Chemistry",
+            "no"
+          ],
+          "personalized",
+          2
+        ],
+        [
+          [
+            "Chemistry",
+            "yes"
+          ],
+          "control",
+          2
+        ],
+        [
+          [
+            "Chemistry",
+            "yes"
+          ],
+          "personalized",
+          2
+        ],
+        [
+          [
+            "Physics",
+            "no"
+          ],
+          "control",
+          2
+        ],
+        [
+          [
+            "Physics",
+            "no"
+          ],
+          "personalized",
+          2
+        ],
+        [
+          [
+            "Physics",
+            "yes"
+          ],
+          "control",
+          2
+        ],
+        [
+          [
+            "Physics",
+            "yes"
+          ],
+          "personalized",
+          2
+        ]
+      ]
+    }
+  ]
+}

@@ -16,6 +16,7 @@ outbox*/
 *.eml
 *.jsonl
 examples/**/assignments.csv
+!examples/03_survey_experiment/assignments.csv
 /assignments.csv
 
 # Secrets and local tool state
