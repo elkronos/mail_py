@@ -94,7 +94,7 @@ correct even if you've sorted, filtered or appended to the CSV in the
 meantime. Tools that resume "from row N" can silently skip or repeat people
 when the file changes. An experiment keeps everyone's arm across such changes
 only with its assignments table (`--assignments`), which a resumed run reuses;
-see [Experiments](experiments.md).
+see [freezing the assignment](experiments.md#freezing-the-assignment).
 
 Rows a run skips, because the log records them or an exclusion list names
 them, are not validated or rendered: a certificate deleted after its message
