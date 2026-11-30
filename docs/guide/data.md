@@ -76,6 +76,65 @@ rows of the data file.
     and "verifying" addresses by probing mail servers is unreliable and
     frowned upon by providers.
 
+## Choosing recipients
+
+`--where COLUMN=VALUE` (`where=` in Python) sends only to the rows whose
+cell equals VALUE, and `--where COLUMN!=VALUE` to the other rows. The
+comparison ignores letter case and spaces around the cell, and a missing
+cell counts as empty. Repeat `--where` to require several conditions:
+
+```bash
+email-merge -t invite.txt -d panel.csv --from lab@example.org --where dept=Biology --where wave=2
+```
+
+Rows left out get no result: the preview prints `Left out by --where
+dept=Biology, wave=2: 40 row(s)`, and `MergeReport.filtered` counts them.
+They are not validated, except that an address may still appear only once
+in the data (unless `--allow-duplicates`), so a row left out cannot hide a
+second row for the same person. For each condition, a warning lists the
+values the column holds and how many rows each kept or left out, so a value
+spelled another way (`Bio`, `biology `) shows up before anything is sent.
+
+In Python, `where=` also takes a function that gets each row as a dict and
+keeps it when it returns true:
+
+```python
+from email_merge_tool import mail_merge
+
+
+def recent(row):
+    return row["joined"] >= "2024-01-01"
+
+
+report = mail_merge("invite.txt", "panel.csv", sender="lab@example.org", where=recent)
+```
+
+Rows left out are not randomized, so with `--seed` a different `--where`
+gives a different assignment. Use the same `--where` on every run of a
+mailing, `--resume` included.
+
+## Consent records
+
+Keep each person's consent in the data, for example a `consent` column with
+the basis (`express`, `implied`, `withdrawn`) and a `consent_date` column,
+and send only to rows that allow it:
+
+```bash
+email-merge -t news.txt -d members.csv --from lab@example.org --where consent=express \
+    --send --log news.jsonl
+```
+
+Name the values that allow contact; do not filter out the ones that
+withdraw it. `--where consent!=withdrawn` keeps every row whose cell is
+empty, missing or written another way (`Withdrawn 2024-03`, `opt-out`) and
+mails those people. The warning that lists the column's values shows what
+each condition kept. Rules that depend on dates, such as implied consent
+that lapses after two years, need a `where=` function in Python. Keep the
+data file and the send logs: together they record who was contacted and on
+what basis. Opt-outs belong in a suppression list too (see
+[deliverability](deliverability.md)). This is not legal advice; the rules
+depend on where you and the recipients are.
+
 ## Address normalization
 
 For de-duplication, exclusion lists and resume, addresses are compared after

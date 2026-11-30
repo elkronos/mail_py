@@ -767,3 +767,23 @@ def _row_issues(
                 if not (record.get(name) or "").strip():
                     issues.append(Issue(row, "warning", f"empty value for {{{name}}}"))
     return issues
+
+
+def _parse_where(expr: str) -> tuple[str, bool, str]:
+    """``(column, negate, value)`` of a ``COLUMN=VALUE`` or ``COLUMN!=VALUE`` condition, split at its first operator.
+
+    Raises:
+        ValueError: no operator, or no column name.
+    """
+    equals = expr.find("=")
+    negate = equals > 0 and expr[equals - 1] == "!"
+    column = expr[: equals - 1 if negate else equals].strip()
+    if equals == -1 or not column:
+        raise ValueError(f"where (--where) needs COLUMN=VALUE or COLUMN!=VALUE, got {expr!r}")
+    return column, negate, expr[equals + 1 :].strip()
+
+
+def _where_keeps(record: Mapping[str, str], column: str, negate: bool, value: str) -> bool:
+    """Whether a record passes one condition: its cell equals ``value``, ignoring case and surrounding spaces."""
+    equal = (record.get(column) or "").strip().casefold() == value.casefold()
+    return equal != negate

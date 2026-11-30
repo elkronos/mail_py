@@ -31,6 +31,7 @@ Without `--send`, the command validates everything, prints the first message
 | `--exclude FILE` | Addresses to skip: `.txt` (one per line), `.csv` or `.json`, or a `.jsonl` send log (its `sent` and `uncertain` addresses). Repeatable; every list applies, and the preview counts the rows each one skips. Every entry must be one valid address; see [reminder waves](guide/resume.md#reminder-waves). |
 | `--exclude-field COLUMN` | Address column of `--exclude` and `--only-sent-in` `.csv`/`.json` files. By default the column named like `--to-field` in any letter case, or a file's only column. |
 | `--exclude-status LIST` | The statuses an `--exclude` send log contributes, comma-separated: `sent`, `uncertain`, `failed`, `bounced` (default `sent,uncertain`). |
+| `--where EXPR` | Send only to rows where `COLUMN=VALUE` (or `COLUMN!=VALUE`), ignoring letter case and surrounding spaces. Repeatable; every condition must hold. Rows left out get no result; see [choosing recipients](guide/data.md#choosing-recipients). |
 | `--only-sent-in LOG` | Send only to addresses LOG records as `sent` or `uncertain`, such as the people the first wave reached; other rows are skipped as `not in the earlier wave`. Repeatable. |
 | `--seed SEED` | Randomly assign templates, reproducibly. |
 | `--strata COLUMN` | Stratify the assignment on this column. Repeatable. |
@@ -108,6 +109,9 @@ email-merge -t long.txt -t short.txt -d panel.csv --from me@example.edu \
 
 # Two templates that share a file name, named on the command line
 email-merge -t formal=en/invite.txt -t casual=de/invite.txt -d panel.csv --from me@example.edu --seed 7
+
+# Only the people who gave express consent (name the values that allow contact)
+email-merge -t news.txt -d members.csv --from me@example.edu --where consent=express --send --log news.jsonl
 
 # Reminder to the people the first wave reached, except those who responded
 email-merge -t reminder.txt -d panel.csv --from me@example.edu --only-sent-in invite.jsonl --exclude responded.txt \

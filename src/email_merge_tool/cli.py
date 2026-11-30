@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any
 
 from . import __version__
-from .data import DataError
+from .data import DataError, _parse_where
 from .experiment import HOLDOUT
 from .merge import MergeReport, Result, mail_merge
 from .sendlog import LOG_STATUSES, _scan
@@ -130,6 +130,12 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="LIST",
         help="statuses a --exclude send log contributes, comma-separated: sent, uncertain, failed, bounced "
         "(default: sent,uncertain)",
+    )
+    g.add_argument(
+        "--where",
+        action="append",
+        metavar="EXPR",
+        help="send only to rows where COLUMN=VALUE (or COLUMN!=VALUE), ignoring case; repeatable, all must hold",
     )
     g.add_argument(
         "--only-sent-in",
@@ -309,6 +315,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
         if not args.exclude:
             parser.error("--exclude-status applies to send logs given with --exclude; pass one")
+    for expr in args.where or []:
+        try:
+            _parse_where(expr)
+        except ValueError as exc:
+            parser.error(str(exc))
     if args.exclude_field is not None and not (args.exclude or args.only_sent_in):
         parser.error("--exclude-field names the address column of --exclude or --only-sent-in files; pass one")
     variant_map: dict[str, str] | None = None
@@ -352,6 +363,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             exclude_field=args.exclude_field,
             exclude_statuses=statuses,
             include=[Path(p) for p in args.only_sent_in] if args.only_sent_in else None,
+            where=args.where,
             log_path=args.log,
             resume=args.resume,
             retry_bounced=args.retry_bounced,
@@ -379,6 +391,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(line)
         if preview.skipped:
             print(_skipped_line(preview))
+        if preview.filtered:
+            print(_filtered_line(preview, args.where))
         if args.log:
             _show_log(Path(args.log))
         if not args.send:
@@ -414,6 +428,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"\nDone: {report.summary()}.")
         if report.skipped:
             print(_skipped_line(report))
+        if report.filtered:
+            print(_filtered_line(report, args.where))
         if report.uncertain:
             kept = "They are logged as 'uncertain', and --resume will not send them again." if args.log else ""
             print(
@@ -466,6 +482,11 @@ def _skip_reasons(report: MergeReport) -> str:
     """`` (already in the send log: 2, limit reached: 1)``: how many rows were skipped for each reason."""
     reasons = report.skip_counts()
     return f" ({', '.join(f'{detail}: {n}' for detail, n in reasons.items())})" if reasons else ""
+
+
+def _filtered_line(report: MergeReport, where: Sequence[str]) -> str:
+    """``Left out by --where consent=express: 4 row(s)``."""
+    return f"Left out by --where {', '.join(where)}: {report.filtered} row(s)"
 
 
 def _skipped_line(report: MergeReport) -> str:

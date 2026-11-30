@@ -520,3 +520,24 @@ def test_only_sent_in_and_exclude_status(files, fake_smtp, capsys, monkeypatch):
             main([*base, *extra])
         assert info.value.code == 2 and message in capsys.readouterr().err
     assert calls == []  # refused before any file was read
+
+
+def test_where_option(files, capsys):
+    (files / "people.csv").write_text(
+        "email,first_name,consent\nann@example.org,Ann,express\nbo@example.org,Bo,withdrawn\n", encoding="utf-8"
+    )
+    code = main(
+        ["-t", str(files / "invite.txt"), "-d", str(files / "people.csv"), "--from", "t@example.org"]
+        + ["--where", "consent=express"]
+    )
+    captured = capsys.readouterr()
+    assert code == 0 and "Dry run: 1 message(s) ready." in captured.out
+    assert "Left out by --where consent=express: 1 row(s)" in captured.out
+    assert "warning: where: consent=express: kept express (1); left out withdrawn (1)" in captured.err
+
+
+def test_bad_where_syntax_exits_2(files, capsys):
+    with pytest.raises(SystemExit) as info:
+        main(["-t", str(files / "invite.txt"), "-d", str(files / "missing.csv"), "--where", "consent"])
+    assert info.value.code == 2
+    assert "where (--where) needs COLUMN=VALUE or COLUMN!=VALUE, got 'consent'" in capsys.readouterr().err

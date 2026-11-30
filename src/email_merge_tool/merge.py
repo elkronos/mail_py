@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import dataclasses
+import difflib
 import hashlib
 import inspect
 import json
@@ -28,8 +29,10 @@ from .data import (
     _column_issues,
     _load_address_source,
     _parse_mailbox,
+    _parse_where,
     _row_issues,
     _valid_address_list,
+    _where_keeps,
     is_valid_address,
     load_recipients,
     normalize_address,
@@ -125,12 +128,14 @@ class MergeReport:
         issues: Validation warnings (errors abort the run before sending).
         messages: The built messages in a dry run, for inspection.
         assignments: Experimental assignments, if variants were used.
+        filtered: Rows that ``where`` left out of the run; they have no result.
     """
 
     results: list[Result] = field(default_factory=list)
     issues: list[Issue] = field(default_factory=list)
     messages: list[EmailMessage] = field(default_factory=list)
     assignments: list[Assignment] = field(default_factory=list)
+    filtered: int = 0
 
     def count(self, status: str) -> int:
         return sum(r.status == status for r in self.results)
@@ -231,6 +236,7 @@ def mail_merge(
     exclude_field: str | None = None,
     exclude_statuses: Collection[str] | None = None,
     include: object = None,
+    where: str | Sequence[str] | Callable[[Mapping[str, str]], object] | None = None,
     log_path: str | Path | None = None,
     resume: bool = False,
     retry_bounced: bool = False,
@@ -344,6 +350,17 @@ def mail_merge(
             ``exclude``. A send log contributes the addresses it records as
             ``sent`` or ``uncertain``. Other rows are skipped as ``not in the
             earlier wave``.
+        where: Send only to the rows that match, e.g. ``"consent=express"``,
+            or several conditions that must all hold. ``COLUMN=VALUE``
+            matches a cell equal to VALUE, ignoring letter case and
+            surrounding spaces (a missing cell is empty), and
+            ``COLUMN!=VALUE`` the other rows. A function instead gets each
+            row as a dict and keeps it when it returns true. Rows left out
+            get no result, are counted in :attr:`MergeReport.filtered`, and
+            are not validated or randomized, except that every address must
+            still be unique. Each condition's column values and how many
+            rows each kept or left out are listed as a warning. Use the same
+            ``where`` on every run of a mailing, ``resume`` included.
         log_path: JSON Lines send log (audit trail; required for ``resume``).
             If the file already records sent messages, ``resume=True`` is
             required, so running the same command twice cannot email
@@ -434,6 +451,7 @@ def mail_merge(
     """
     seed = _coerce_seed(seed)
     statuses = _log_statuses(exclude_statuses, exclude)
+    conditions = _where_conditions(where)
     if exclude_field is not None and (not exclude_field.strip() or (exclude is None and include is None)):
         raise ValueError(
             "exclude_field (--exclude-field) names the address column of exclude= or include= lists; "
@@ -505,6 +523,13 @@ def mail_merge(
     optional -= {*([strata] if isinstance(strata, str) else strata or [])}
     issues = _column_issues(records, fields, to_field)
     keys = {normalize_address(r.get(to_field) or "") for r in records}
+    kept = list(range(len(records)))  # the records `where` keeps, by index
+    if where is not None and not any(i.severity == "error" for i in issues):
+        kept, where_issues = _apply_where(records, where, conditions)
+        issues += where_issues
+    left_out = {index: _LEFT_OUT for index in range(len(records))}
+    for index in kept:
+        del left_out[index]
     skip: dict[str, str] = {}  # excluded address -> the label of the first list holding it
     sources: dict[str, set[str]] = {}
     source_issues: list[Issue] = []
@@ -540,9 +565,9 @@ def mail_merge(
     # message sent yesterday would.
     row_keys = _row_keys(records)
     rows = [
-        _Planned(row, record, to, normalize_address(to), None, None, None, 0, row_key=row_keys[row - 1])
-        for row, record in enumerate(records, start=1)
-        for to in [str(record.get(to_field) or "").strip()]
+        _Planned(index + 1, records[index], to, normalize_address(to), None, None, None, 0, row_key=row_keys[index])
+        for index in kept
+        for to in [str(records[index].get(to_field) or "").strip()]
     ]
     plan_issues: list[Issue] = []
     if not any(i.severity == "error" for i in issues):  # the address and placeholder columns exist
@@ -556,14 +581,17 @@ def mail_merge(
             bounced=bounced,
             allow_duplicates=allow_duplicates,
         )
+        reasons: dict[int, str | None] = {**left_out, **{p.row - 1: p.reason for p in rows}}
         issues += _row_issues(
             records,
             fields,
             to_field=to_field,
             allow_duplicates=allow_duplicates,
             optional_fields=optional,
-            skipped=[p.reason for p in rows],
+            skipped=[reasons[index] for index in range(len(records))],
         )
+        if allow_duplicates and left_out:
+            plan_issues += _left_out_but_sent(rows, records, left_out, to_field)
     issues[:0] = [i for i in source_issues if i.severity == "error"]
     if exclude is not None and not any(i.severity == "error" and i.where == "exclude list" for i in source_issues):
         issues += _source_warnings(sources, keys, "exclude")
@@ -627,8 +655,9 @@ def mail_merge(
     for issue in report.issues:  # so a caller of the API sees them before anything is sent
         logger.warning("%s", issue)
 
+    chosen = [records[index] for index in kept]  # the rows `where` keeps: only they are randomized
     arms = _plan_arms(
-        records,
+        chosen,
         tpls,
         to_field=to_field,
         seed=seed,
@@ -646,7 +675,8 @@ def mail_merge(
     )
     labelled = len(tpls) > 1 or seed is not None or variant_field is not None or variants_from is not None
     if resume and log_path is not None and labelled:  # with one plain template, a renamed file is no new arm
-        arms.issues += _arm_changes(records, arms.labels, state.latest_delivered, to_field)
+        arms.issues += _arm_changes(chosen, arms.labels, state.latest_delivered, to_field)
+    arms.issues = [i if i.row is None else dataclasses.replace(i, row=kept[i.row - 1] + 1) for i in arms.issues]
     errors = [i for i in arms.issues if i.severity == "error"]
     if errors:
         raise DataError(_describe(errors), errors)
@@ -654,6 +684,8 @@ def mail_merge(
         logger.warning("%s", issue)
     report.issues += arms.issues
     report.assignments = arms.assignments
+    report.filtered = len(records) - len(kept)
+    ids = {kept[index] + 1: pid for index, pid in enumerate(arms.ids)}  # data row -> id_field value
 
     large: list[tuple[int, int]] = []  # (row, size) of messages over LARGE_MESSAGE
     large_html: list[tuple[int, int]] = []  # (row, size) of HTML parts over LARGE_HTML
@@ -826,7 +858,7 @@ def mail_merge(
         if log is not None:
             log.close()
         for p in planned:
-            result = Result(p.to, "skipped", _label(p), detail=p.reason or LIMITED, id=arms.ids[p.row - 1])
+            result = Result(p.to, "skipped", _label(p), detail=p.reason or LIMITED, id=ids.get(p.row))
             report.results.append(result)
             if progress is not None:
                 progress(result)
@@ -869,6 +901,7 @@ def mail_merge(
                 "exclude_field": exclude_field,
                 "exclude_statuses": None if statuses is None else sorted(statuses),
                 "include_sources": list(waves) if include is not None else None,
+                "where": _where_text(where),
             },
             planned=len(now),
         )
@@ -905,7 +938,7 @@ def mail_merge(
                 "bcc": planned_row.bcc,
                 "row_key": planned_row.row_key,
             }
-            pid = arms.ids[planned_row.row - 1]
+            pid = ids.get(planned_row.row)
             if pid is not None:
                 row_fields["id"] = pid
             if planned_row.reason is not None:  # skipped rows are counted in run_end, not logged one by one
@@ -1215,6 +1248,98 @@ def _source_warnings(sources: Mapping[str, set[str]], keys: Collection[str], pur
             continue
         issues.append(Issue(None, "warning", note, where=f"{purpose} list"))
     return issues
+
+
+#: The reason a row `where` leaves out has, for the checks that still cover it.
+_LEFT_OUT = "left out by where"
+
+
+def _where_conditions(where: object) -> list[tuple[str, bool, str]]:
+    """The parsed conditions of a string ``where`` (none for a function or None); ValueError for a malformed one."""
+    if where is None or callable(where):
+        return []
+    texts = [where] if isinstance(where, str) else list(where)  # type: ignore[call-overload]
+    if not all(isinstance(text, str) for text in texts):
+        raise ValueError("where (--where) takes COLUMN=VALUE strings or a function of the row")
+    return [_parse_where(text) for text in texts]
+
+
+def _where_text(where: object) -> object:
+    """``where`` as the run header records it: the conditions, or the function's name."""
+    if where is None or isinstance(where, str):
+        return where
+    if callable(where):
+        return f"function {getattr(where, '__qualname__', type(where).__name__)}"
+    return list(where)  # type: ignore[call-overload]
+
+
+def _apply_where(
+    records: Sequence[Mapping[str, str]], where: object, conditions: Sequence[tuple[str, bool, str]]
+) -> tuple[list[int], list[Issue]]:
+    """The indexes of the records ``where`` keeps, and issues.
+
+    Errors: a condition names a column the data lacks, or no row is kept.
+    Warnings: for each condition, its column's values with how many rows it
+    keeps and leaves out, so a value spelled another way is seen.
+    """
+    texts = [where] if isinstance(where, str) else [] if callable(where) else list(where)  # type: ignore[call-overload]
+    columns = list(dict.fromkeys(name for record in records for name in record))
+    issues = []
+    for text, (column, _, _) in zip(texts, conditions, strict=True):
+        if column not in columns:
+            close = difflib.get_close_matches(column, columns, n=1)
+            hint = f"; did you mean {close[0]!r}?" if close else ""
+            issues.append(Issue(None, "error", f"{text}: no column {column!r}{hint}", where="where"))
+    if issues:
+        return [], issues
+    if callable(where):
+        kept = [index for index, record in enumerate(records) if where(record)]
+    else:
+        kept = [
+            index
+            for index, record in enumerate(records)
+            if all(_where_keeps(record, *condition) for condition in conditions)
+        ]
+    for text, condition in zip(texts, conditions, strict=True):
+        issues.append(Issue(None, "warning", f"{text}: {_where_values(records, condition)}", where="where"))
+    if not kept:
+        shown = " and ".join(texts) if texts else "the where function"
+        issues.append(Issue(None, "error", f"{shown} matches none of the {len(records)} rows", where="where"))
+    return kept, issues
+
+
+def _where_values(records: Sequence[Mapping[str, str]], condition: tuple[str, bool, str], shown: int = 10) -> str:
+    """``kept express (112); left out withdrawn (4), (empty) (3)``: a column's values and the rows a condition gives."""
+    counts: dict[bool, dict[str, int]] = {True: {}, False: {}}
+    for record in records:
+        value = (record.get(condition[0]) or "").strip()
+        side = counts[_where_keeps(record, *condition)]
+        side[value] = side.get(value, 0) + 1
+    parts = []
+    for keeps, label in ((True, "kept"), (False, "left out")):
+        values = sorted(counts[keeps].items(), key=lambda item: -item[1])
+        if not values:
+            continue
+        listed = ", ".join(f"{value or '(empty)'} ({n})" for value, n in values[:shown])
+        more = f" ... and {len(values) - shown} more values" if len(values) > shown else ""
+        parts.append(f"{label} {listed}{more}")
+    return "; ".join(parts)
+
+
+def _left_out_but_sent(
+    rows: Sequence[_Planned], records: Sequence[Mapping[str, str]], left_out: Collection[int], to_field: str
+) -> list[Issue]:
+    """A warning naming each address ``where`` leaves out on one row and another row sends (``allow_duplicates``)."""
+    sent = {p.key: p.row for p in rows if p.reason is None}
+    notes = []
+    for index in sorted(left_out):
+        key = normalize_address(records[index].get(to_field) or "")
+        if key in sent:
+            notes.append(f"{key} is left out by where on row {index + 1} but sent on row {sent[key]}")
+    if not notes:
+        return []
+    more = f"; ... and {len(notes) - 10} more" if len(notes) > 10 else ""
+    return [Issue(None, "warning", "; ".join(notes[:10]) + more, where="where")]
 
 
 def _include_issues(waves: Mapping[str, set[str]], keys: Collection[str]) -> list[Issue]:

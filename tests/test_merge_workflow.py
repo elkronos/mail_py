@@ -1506,3 +1506,84 @@ def test_exclude_a_log_by_status(people, tmp_path):
         mail_merge(TPL, people, sender=SENDER, exclude_statuses={"bounced"})
     with pytest.raises(ValueError, match="exclude_field \\(--exclude-field\\) names the address column"):
         mail_merge(TPL, people, sender=SENDER, exclude_field="Address")
+
+
+def test_where_filters_rows_and_counts_them(people):
+    report = mail_merge(TPL, people, sender=SENDER, where="dept=bio")
+    assert [r.to for r in report.results] == ["ann@example.org", "bo@example.org"] and report.filtered == 2
+    report = mail_merge(TPL, people, sender=SENDER, where=["dept!=bio"])
+    assert [r.to for r in report.results] == ["cy@example.org", "di@example.org"]
+    report = mail_merge(TPL, people, sender=SENDER, where=lambda row: row["id"] in ("1", "3"))
+    assert [r.to for r in report.results] == ["ann@example.org", "cy@example.org"] and report.filtered == 2
+    rows = [dict(p, first_name="" if p["id"] == "4" else p["first_name"]) for p in people]
+    rows[0]["email"] = "not an address"  # left out, so only a warning
+    report = mail_merge(TPL, rows, sender=SENDER, where="dept=chem")
+    assert [str(i) for i in report.issues if i.where != "where"] == [
+        "warning: row 1: invalid email address 'not an address' (no @ sign); not sent this run (left out by where)",
+        "warning: row 4: empty value for {first_name}",
+    ]
+
+
+def test_where_ignores_case_and_spaces(people):
+    rows = [dict(p, dept=" BIO ") if p["id"] == "2" else p for p in people]
+    report = mail_merge(TPL, rows, sender=SENDER, where=" dept = Bio")
+    assert [r.to for r in report.results] == ["ann@example.org", "bo@example.org"]
+    rows = [{k: v for k, v in p.items() if k != "dept"} if p["id"] == "4" else p for p in people]
+    report = mail_merge(TPL, rows, sender=SENDER, where="dept=")  # a missing cell is empty
+    assert [r.to for r in report.results] == ["di@example.org"]
+
+
+def test_where_unknown_column_suggests(people):
+    with pytest.raises(DataError) as caught:
+        mail_merge(TPL, people, sender=SENDER, where=["dept=bio", "frist_name=Ann"])
+    assert [i.message for i in caught.value.issues] == [
+        "frist_name=Ann: no column 'frist_name'; did you mean 'first_name'?"
+    ]
+    with pytest.raises(ValueError, match="where \\(--where\\) needs COLUMN=VALUE or COLUMN!=VALUE, got 'dept'"):
+        mail_merge(TPL, "missing.csv", sender=SENDER, where="dept")  # checked before the data is read
+
+
+def test_where_that_keeps_no_rows_is_an_error(people):
+    with pytest.raises(DataError, match="dept=physics matches none of the 4 rows"):
+        mail_merge(TPL, people, sender=SENDER, where="dept=physics")
+
+
+def test_where_lists_the_values_it_compared(people):
+    consent = ["withdrawn", "Withdrawn 2024", "", "express"]
+    rows = [dict(p, consent=c) for p, c in zip(people, consent, strict=True)]
+    report = mail_merge(TPL, rows, sender=SENDER, where="consent!=withdrawn")
+    assert [r.to for r in report.results] == ["bo@example.org", "cy@example.org", "di@example.org"]
+    assert [str(i) for i in report.issues] == [
+        "warning: where: consent!=withdrawn: kept Withdrawn 2024 (1), (empty) (1), express (1); left out withdrawn (1)"
+    ]
+
+
+def test_where_does_not_hide_a_duplicate(people, fake_smtp, tmp_path):
+    rows = [dict(p, consent="express") for p in people]
+    rows[1]["consent"] = "withdrawn"
+    rows.append(dict(rows[1], consent="express", id="7"))  # bo again, on row 5
+    log = tmp_path / "log.jsonl"
+    with pytest.raises(DataError) as caught:
+        mail_merge(TPL, rows, sender=SENDER, where="consent=express", dry_run=False, transport=gmail(), log_path=log)
+    assert [str(i) for i in caught.value.issues] == [
+        "error: row 5: duplicate address 'bo@example.org' (first seen in row 2)"
+    ]
+    assert fake_smtp.instances == []
+    report = mail_merge(TPL, rows, sender=SENDER, where="consent=express", allow_duplicates=True)
+    assert [r.to for r in report.results] == ["ann@example.org", "cy@example.org", "di@example.org", "bo@example.org"]
+    assert "bo@example.org is left out by where on row 2 but sent on row 5" in [i.message for i in report.issues]
+
+
+def test_where_keeps_data_row_numbers_in_experiment_errors(people):
+    tpls = {"a": TPL, "b": TPL}
+    rows = [dict(p, arm="a") for p in people]
+    rows[2]["arm"] = "c"
+    with pytest.raises(DataError) as caught:
+        mail_merge(tpls, rows, sender=SENDER, variant_field="arm", where="dept=chem")
+    assert [str(i) for i in caught.value.issues] == ["error: row 3: arm='c' is not one of ['a', 'b']"]
+
+
+def test_where_keeps_each_rows_id(people):
+    rows = [dict(p, pid=f"p{p['id']}") for p in people]
+    report = mail_merge({"a": TPL, "b": TPL}, rows, sender=SENDER, seed=1, id_field="pid", where="dept=chem")
+    assert [(r.to, r.id) for r in report.results] == [("cy@example.org", "p3"), ("di@example.org", "p4")]
