@@ -1,3 +1,4 @@
+import io
 import json
 from email.message import EmailMessage
 from email.utils import getaddresses
@@ -43,6 +44,72 @@ def test_other_sources():
         load_recipients("people.xlsx")
     with pytest.raises(DataError):
         load_recipients(42)
+
+
+def test_recipients_from_bytes_and_open_files(tmp_path):
+    text = 'email,name\r\nann@example.org,"Lee, Ann"\r\nbo@example.org,"Bo\r\nSecond line"\r\n'
+    path = tmp_path / "people.csv"
+    path.write_bytes(text.encode("utf-8"))
+    expected = load_recipients(path)
+    assert expected[0] == {"email": "ann@example.org", "name": "Lee, Ann"}
+    data = text.encode("utf-8")
+    assert load_recipients(data) == expected
+    assert load_recipients(bytearray(data)) == expected
+    assert load_recipients(io.BytesIO(b"\xef\xbb\xbf" + data)) == expected
+    assert load_recipients(io.StringIO("\ufeff" + text)) == expected
+    with path.open("rb") as handle:
+        assert load_recipients(handle) == expected
+    with path.open(encoding="utf-8", newline="") as handle:
+        assert load_recipients(handle) == expected
+    latin = io.BytesIO("email,name\nann@example.org,Zoë\n".encode("cp1252"))
+    with pytest.raises(DataError, match="uploaded data is not valid utf-8-sig; re-save as UTF-8 or pass encoding="):
+        load_recipients(latin)
+    latin.seek(0)
+    assert load_recipients(latin, encoding="cp1252") == [{"email": "ann@example.org", "name": "Zoë"}]
+    with pytest.raises(DataError, match="read only once"):
+        load_recipients(latin)
+
+
+def test_format_overrides_or_sniffs(tmp_path):
+    rows = [{"email": "a@example.org", "n": "1"}]
+    assert load_recipients(b' \n[{"email": "a@example.org", "n": 1}]') == rows
+    assert load_recipients(io.BytesIO(b"email,n\na@example.org,1\n")) == rows
+    report = tmp_path / "report.txt"
+    report.write_text("email,n\na@example.org,1\n", encoding="utf-8")
+    with pytest.raises(DataError, match="unsupported file type '.txt'.*format='csv'"):
+        load_recipients(report)
+    assert load_recipients(report, format="csv") == rows
+    with report.open("rb") as handle:  # a name without .csv or .json: sniffed
+        assert load_recipients(handle) == rows
+    named = tmp_path / "rows.json"
+    named.write_text('[{"email": "a@example.org", "n": 1}]', encoding="utf-8")
+    with named.open("rb") as handle:  # the name says JSON
+        assert load_recipients(handle) == rows
+    with pytest.raises(DataError, match="invalid JSON"):
+        load_recipients(b"email,n\n", format="json")
+    with pytest.raises(DataError, match="format must be 'csv' or 'json'"):
+        load_recipients(b"email\n", format="xlsx")
+
+
+def test_upload_gets_the_strict_csv_checks(tmp_path):
+    text = 'email,note\nann@example.org,"unclosed\nbo@example.org,hello\n'
+    path = tmp_path / "people.csv"
+    path.write_text(text, encoding="utf-8")
+    with pytest.raises(DataError) as from_file:
+        load_recipients(path)
+    with pytest.raises(DataError) as from_upload:
+        load_recipients(io.BytesIO(text.encode("utf-8")))
+    assert str(from_upload.value) == str(from_file.value).replace(str(path), "uploaded data")
+    assert str(from_upload.value).startswith("uploaded data: ")
+    with pytest.raises(DataError, match="uploaded data: duplicate column"):
+        load_recipients(b"email,name,name\n")
+    with pytest.raises(DataError, match=r"uploaded data: row 1 \(line 2\) has more fields"):
+        load_recipients(b"email,name\nann@example.org,Smith, Ann\n")
+
+
+def test_csv_text_passed_as_a_path_gets_a_hint():
+    with pytest.raises(DataError, match=r"look like CSV text, not a file name; pass io.StringIO\(text\)"):
+        load_recipients("email,name\nann@example.org,Ann\n")
 
 
 def test_dataframe_duck_typing():

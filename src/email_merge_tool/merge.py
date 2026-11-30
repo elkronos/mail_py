@@ -235,7 +235,11 @@ def mail_merge(
             them (list or ``{name: template}``). With more than one template
             each recipient receives exactly one, chosen by random assignment
             (``seed`` required) or by ``variant_field``.
-        recipients: CSV/JSON path, list of dicts, or pandas DataFrame.
+        recipients: CSV/JSON path, its contents as bytes or an open file
+            (an upload), list of dicts, or pandas DataFrame (see
+            :func:`load_recipients`). An open file is read once: to preview
+            and then send, load it with :func:`load_recipients` and pass the
+            list to both calls.
         sender: From address (``"Name <addr>"``). Required unless every
             template sets ``From:``.
         envelope_from: Envelope sender (SMTP ``MAIL FROM``, which becomes

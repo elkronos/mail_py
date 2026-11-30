@@ -5,6 +5,7 @@ from __future__ import annotations
 import codecs
 import csv
 import difflib
+import io
 import json
 import re
 import unicodedata
@@ -114,33 +115,102 @@ def _clean(records: Iterable[Mapping[object, object]], source: str) -> list[Reco
     return cleaned
 
 
-def load_recipients(source: object, *, encoding: str = "utf-8-sig") -> list[Record]:
+def load_recipients(source: object, *, encoding: str = "utf-8-sig", format: str | None = None) -> list[Record]:
     """Load recipients as a list of ``{column: str}`` dicts.
 
-    Accepts a path to a ``.csv`` or ``.json`` file, a list (or other iterable)
-    of dicts, or a pandas ``DataFrame``. All values are converted to strings,
-    missing values become ``""``, and column names are stripped of whitespace.
+    Accepts a path to a ``.csv`` or ``.json`` file, the contents of such a
+    file as bytes or an open file (text or binary, such as an upload from a
+    web form), a list (or other iterable) of dicts, or a pandas
+    ``DataFrame``. All values are converted to strings, missing values become
+    ``""``, and column names are stripped of whitespace. Every CSV source gets
+    the same strict checks as a CSV file.
 
     The default encoding ``utf-8-sig`` also reads UTF-8 files saved by Excel,
     which begin with a byte-order mark that would otherwise corrupt the first
     column name.
+
+    Args:
+        source: Where the recipients are.
+        encoding: Encoding of files, bytes and binary files.
+        format: ``"csv"`` or ``"json"``. For a path it replaces the file
+            name's suffix, so ``report.txt`` loads with ``format="csv"``. For
+            bytes and open files the default comes from the file's name when
+            it ends in ``.csv`` or ``.json``, and otherwise from the content:
+            JSON when it starts with ``[``, CSV otherwise.
+
+    Raises:
+        DataError: the source cannot be read or is not valid CSV or JSON.
     """
+    if format is not None and format not in ("csv", "json"):
+        raise DataError(f"format must be 'csv' or 'json', not {format!r}")
+    if isinstance(source, str) and ("\n" in source or "\r" in source):
+        raise DataError("recipients look like CSV text, not a file name; pass io.StringIO(text) or the bytes")
     if isinstance(source, (str, Path)):
-        return _load_file(Path(source), encoding)
+        return _load_file(Path(source), encoding, format)
+    if isinstance(source, (bytes, bytearray, memoryview)):
+        return _load_text(_decode(bytes(source), encoding, "uploaded data"), format, "uploaded data")
+    if hasattr(source, "read"):  # an open file; before the iterable case, since files iterate as lines
+        label = str(getattr(source, "name", "") or "uploaded data")
+        data = source.read()
+        if not data:
+            raise DataError(
+                f"{label} is empty; an open file can be read only once, so to use it twice load it with "
+                "load_recipients and pass the list"
+            )
+        if isinstance(data, (bytes, bytearray, memoryview)):
+            data = _decode(bytes(data), encoding, label)
+        if not isinstance(data, str):
+            raise DataError(f"{label}: reading it gave {type(data).__name__}, not text or bytes")
+        return _load_text(data, format, label)
     if hasattr(source, "to_dict") and hasattr(source, "columns"):  # pandas.DataFrame
         return _clean(source.to_dict(orient="records"), "DataFrame")
-    if isinstance(source, Iterable) and not isinstance(source, (bytes, Mapping)):
+    if isinstance(source, Iterable) and not isinstance(source, Mapping):
         return _clean(source, "data")
-    raise DataError("recipients must be a CSV/JSON path, a list of dicts, or a pandas DataFrame")
+    raise DataError(
+        "recipients must be a CSV/JSON path, its contents as bytes or an open file, a list of dicts, or a pandas "
+        "DataFrame"
+    )
 
 
-def _load_file(path: Path, encoding: str) -> list[Record]:
+def _decode(data: bytes, encoding: str, label: str) -> str:
+    try:
+        return data.decode(encoding)
+    except UnicodeDecodeError:
+        raise DataError(f"{label} is not valid {encoding}; re-save as UTF-8 or pass encoding=") from None
+
+
+def _load_text(text: str, fmt: str | None, label: str) -> list[Record]:
+    """Records from the text of a CSV or JSON file.
+
+    ``fmt`` is ``"csv"``, ``"json"`` or None: then the suffix of ``label``
+    decides, and otherwise the text, which is JSON when it starts with ``[``.
+    """
+    text = text.removeprefix("\ufeff")
+    if fmt is None:
+        fmt = {".csv": "csv", ".json": "json"}.get(Path(label).suffix.lower())
+    if fmt is None:
+        fmt = "json" if text.lstrip().startswith("[") else "csv"
+    if fmt == "json":
+        try:
+            data = json.loads(text)
+        except json.JSONDecodeError as exc:
+            raise DataError(f"{label}: invalid JSON at line {exc.lineno}: {exc.msg}") from None
+        if not isinstance(data, list):
+            raise DataError(f"{label}: expected a JSON array of objects at the top level")
+        return _clean(data, label)
+    return _read_csv(io.StringIO(text, newline=""), label)
+
+
+def _load_file(path: Path, encoding: str, fmt: str | None = None) -> list[Record]:
     suffix = path.suffix.lower()
-    if suffix not in {".csv", ".json"}:
-        raise DataError(f"{path}: unsupported file type {suffix!r}; use .csv or .json")
+    kind = fmt or {".csv": "csv", ".json": "json"}.get(suffix)
+    if kind is None:
+        raise DataError(
+            f"{path}: unsupported file type {suffix!r}; use .csv or .json, or pass format='csv' or format='json'"
+        )
     try:
         with path.open(encoding=encoding, newline="") as handle:
-            if suffix == ".json":
+            if kind == "json":
                 data = json.load(handle)
                 if not isinstance(data, list):
                     raise DataError(f"{path}: expected a JSON array of objects at the top level")
@@ -154,7 +224,7 @@ def _load_file(path: Path, encoding: str) -> list[Record]:
         raise DataError(f"{path}: invalid JSON at line {exc.lineno}: {exc.msg}") from None
 
 
-def _read_csv(handle: Iterable[str], path: Path) -> list[Record]:
+def _read_csv(handle: Iterable[str], path: str | Path) -> list[Record]:
     # strict=True turns an unbalanced quote into an error. Without it, the csv
     # module reads every following line into one cell, so later recipients
     # vanish and their rows are mailed to the person whose cell was opened.

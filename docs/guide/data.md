@@ -6,6 +6,7 @@
 | --- | --- |
 | `.csv` file | First row is the header. UTF-8, with or without a BOM (Excel's "CSV UTF-8" works). Blank lines are skipped. Quoting is strict: an unbalanced double quote is an error that names the line, instead of silently merging the rows below it into one cell. |
 | `.json` file | A top-level array of objects: `[{"email": "...", ...}, ...]`. Nested objects or arrays are rejected. |
+| bytes, or an open file | The contents of a `.csv` or `.json` file, such as an upload from a web form, read once. Text or binary mode both work. Read as CSV or JSON by the file's name when it ends in `.csv` or `.json`, otherwise as JSON when the content starts with `[` and as CSV otherwise; `format="csv"` or `format="json"` says which. CSV gets the same strict checks as a file, and errors name the file, or "uploaded data" for bytes. |
 | list of dicts | e.g. rows you built in Python. |
 | pandas `DataFrame` | Converted with `to_dict("records")`. `NaN` becomes an empty string. |
 
@@ -14,7 +15,24 @@ or `null` values become `""`. Column names have surrounding spaces removed.
 
 If your file isn't UTF-8 (for example, an older Excel export in Windows-1252),
 pass `load_recipients(path, encoding="cp1252")`, or better, re-save it as
-UTF-8.
+UTF-8. A file whose name does not end in `.csv` or `.json`, such as an export
+called `report.txt`, loads with `format="csv"` (or `"json"`).
+
+An open file can be read only once, so to preview and then send from an
+upload, load it once and pass the list to both runs:
+
+```python
+import io
+
+from email_merge_tool import load_recipients, mail_merge
+
+upload = io.BytesIO(b"email,first_name\nann@example.org,Ann\n")  # e.g. request.files["data"]
+people = load_recipients(upload)
+preview = mail_merge("invite.txt", people, sender="Lab <lab@example.org>")
+```
+
+A string with a line break is taken for CSV text rather than a file name, and
+`load_recipients` says to pass `io.StringIO(text)` or the bytes instead.
 
 ## What validation checks
 
