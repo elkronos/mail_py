@@ -27,8 +27,10 @@ header injection, or another control or bidirectional control character.
 from __future__ import annotations
 
 import difflib
+import hashlib
 import html
 import itertools
+import json
 import re
 import unicodedata
 import urllib.parse
@@ -56,6 +58,7 @@ __all__ = [
     "placeholders",
     "fill",
     "header_name",
+    "template_sha256",
 ]
 
 # {name}, {name|fallback}, {name!url} or {name!url|fallback}; the same in
@@ -722,6 +725,16 @@ class Template:
         if not text_body.strip() and (html_body is None or not _HtmlFacts.of(html_body).images):
             raise TemplateError("the message body is empty once the placeholders are filled in")
         return RenderedMessage(to=to, subject=subject, text=text_body, html=html_body, headers=headers)
+
+
+def template_sha256(tpl: Template) -> str:
+    """A fingerprint of what a template sends: the SHA-256 (hex) of its subject, bodies and headers.
+
+    The name is left out, so renaming a template keeps its fingerprint. Send
+    logs and experiment records store it to show which version was sent.
+    """
+    content = {"subject": tpl.subject, "text": tpl.text, "html": tpl.html, "headers": dict(tpl.headers)}
+    return hashlib.sha256(json.dumps(content, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()
 
 
 def _rebuild_template(cls: type[Template], fields: dict[str, Any], headers: dict[str, str]) -> Template:

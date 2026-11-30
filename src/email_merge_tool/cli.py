@@ -330,7 +330,7 @@ def _show_preview(report: MergeReport, count: int) -> None:
         print(issue, file=sys.stderr)
     for message in report.messages[:count]:
         print("-" * 72)
-        for name in ("From", "Sender", "To", "Cc", "Reply-To", "Subject", "List-Unsubscribe"):
+        for name in ("From", "Sender", "To", "Cc", "Bcc", "Reply-To", "Subject", "List-Unsubscribe"):
             if message[name]:
                 print(f"{name}: {message[name]}")
         print()

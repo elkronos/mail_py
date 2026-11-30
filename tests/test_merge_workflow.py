@@ -235,7 +235,7 @@ def test_experiment_assignment_and_log(people, fake_smtp, tmp_path):
         arms = {by_variant[p["email"]] for p in people if p["dept"] == dept}
         assert arms == {"control", "personal"}
     assert out.exists()
-    assert {json.loads(line)["variant"] for line in log.read_text().splitlines()} == {"control", "personal"}
+    assert {r["variant"] for r in read_log(log)} == {"control", "personal"}
     for msg in fake_smtp.instances[0].sent:
         personal = by_variant[msg["To"]] == "personal"
         assert (msg["Subject"] != "Survey") is personal
@@ -988,9 +988,11 @@ def test_interrupt_after_the_server_accepted_is_uncertain(people, fake_smtp, mon
     with pytest.raises(KeyboardInterrupt):
         mail_merge(TPL, people, sender=SENDER, dry_run=False, transport=transport, log_path=log)
     assert transport.transmitted is True
-    assert [(r["to"], r.get("type"), r.get("status")) for r in read_log(log, all_records=True)] == [
-        ("ann@example.org", "sending", None),
-        ("ann@example.org", None, "uncertain"),
+    assert [(r.get("type"), r.get("to"), r.get("status")) for r in read_log(log, all_records=True)] == [
+        ("run", None, None),
+        ("sending", "ann@example.org", None),
+        (None, "ann@example.org", "uncertain"),
+        ("run_end", None, None),
     ]
     monkeypatch.setattr(fake_smtp, "sendmail", sendmail)
     again = mail_merge(TPL, people, sender=SENDER, dry_run=False, transport=gmail(), log_path=log, resume=True)
@@ -1060,7 +1062,7 @@ def test_log_write_failure_after_send_stops_and_resume_skips(people, fake_smtp, 
     write = SendLog.write
 
     def disk_full_on_outcomes(self, **fields):
-        if fields.get("type") != "sending":
+        if "status" in fields:
             raise OSError(28, "No space left on device")
         write(self, **fields)
 
@@ -1081,8 +1083,11 @@ def test_failed_sending_write_sends_nothing(people, fake_smtp, monkeypatch, tmp_
     from email_merge_tool.sendlog import SendLog
 
     def disk_full(self, **fields):
-        raise OSError(28, "No space left on device")
+        if fields.get("type") == "sending":
+            raise OSError(28, "No space left on device")
+        write(self, **fields)
 
+    write = SendLog.write
     monkeypatch.setattr(SendLog, "write", disk_full)
     with pytest.raises(FatalSendError, match="could not write to the send log .*ann@example.org was not sent") as info:
         mail_merge(TPL, people, sender=SENDER, dry_run=False, transport=gmail(), log_path=tmp_path / "log.jsonl")

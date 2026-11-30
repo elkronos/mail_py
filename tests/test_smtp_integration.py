@@ -819,7 +819,10 @@ def test_killed_run_is_uncertain_on_resume(server, tmp_path):
     run.send_signal(signal.SIGKILL)  # a crash, a power loss or `kill -9`
     run.communicate(timeout=30)
     assert [d.rcpt_tos for d in server.delivered] == [["ann@example.org"]]
-    assert [(r.get("type"), r["to"]) for r in read_log(log, all_records=True)] == [("sending", "ann@example.org")]
+    assert [(r["type"], r.get("to")) for r in read_log(log, all_records=True)] == [
+        ("run", None),
+        ("sending", "ann@example.org"),
+    ]
 
     server.data_delay = 0
     preview = _cli(tmp_path, server, log, "--resume")
@@ -835,3 +838,17 @@ def test_killed_run_is_uncertain_on_resume(server, tmp_path):
         ("ann@example.org", "uncertain"),
         ("bo@example.org", "sent"),
     ]
+
+
+ADVISED = Template(subject="Hello {first_name}", text="Dear {first_name}", headers={"Cc": "advisor@example.org"})
+
+
+def test_the_log_says_who_took_a_message_whose_to_was_refused(server, people, sleeps, tmp_path):
+    server.rcpt["ann@example.org"] = ["550 5.7.1 Recipient rejected by policy"]
+    send(server, people[:2], template=ADVISED, tmp_path=tmp_path)
+    records = list(read_log(tmp_path / "log.jsonl"))
+    assert [(r["to"], r["status"], r["accepted"]) for r in records] == [
+        ("ann@example.org", "failed", ["advisor@example.org"]),
+        ("bo@example.org", "sent", ["bo@example.org", "advisor@example.org"]),
+    ]
+    assert records[0]["cc"] == ["advisor@example.org"] and records[0]["bcc"] == []

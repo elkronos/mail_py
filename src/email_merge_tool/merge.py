@@ -3,15 +3,20 @@
 from __future__ import annotations
 
 import dataclasses
+import hashlib
 import inspect
+import json
 import logging
 import operator
+import os
 import re
+import secrets
 import time
 from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 from email.errors import MessageError
 from email.message import EmailMessage
+from email.utils import getaddresses
 from pathlib import Path
 
 from .data import (
@@ -42,6 +47,7 @@ from .templates import (
     header_name,
     load_template,
     placeholders,
+    template_sha256,
 )
 from .transport import (
     _OTHERS,
@@ -385,6 +391,8 @@ def mail_merge(
         issues[:0] = [i for i in log_issues if i.severity == "error"]
         issues += [i for i in log_issues if i.severity != "error"]
         already, orphaned = set(state.delivered), state.orphaned
+        if resume:
+            issues += _template_changes(state.last_run, tpls, Path(log_path))
         if resume and not retry_bounced:
             bounced = state.bounced
     if sender and not is_valid_address(sender):
@@ -565,24 +573,55 @@ def mail_merge(
             already = current
             bounced = set() if retry_bounced else state.bounced
         orphaned = state.orphaned
-        try:
-            _close_orphans(log, state)
-        except BaseException:
-            log.close()
-            raise
 
     active: Transport = DryRunTransport(output_dir)
     if transport is not None and (previewer or not dry_run):
         active = transport
+    done = skip | already | bounced
+    waiting = [(row, b[3]) for row, b in enumerate(built, 1) if normalize_address(b[0]) not in done]
+    now = waiting if limit is None else waiting[:limit]  # the rest is left for a later run
+    run_id: str | None = None
+    if log is not None:
+        run_id = secrets.token_hex(8)
+        header = _run_header(
+            run_id,
+            tpls,
+            recipients,
+            records,
+            skip if exclude is not None else None,
+            sender=sender,
+            envelope_from=envelope_from,
+            transport=active,
+            options={
+                "to_field": to_field,
+                "seed": seed,
+                "strata": strata,
+                "weights": weights,
+                "variant_field": variant_field,
+                "limit": limit,
+                "resume": resume,
+                "retry_bounced": retry_bounced,
+                "allow_duplicates": allow_duplicates,
+            },
+            planned=len(now),
+        )
+        try:
+            log.write(**header)
+            _close_orphans(log, state)
+        except BaseException as exc:
+            log.close()
+            if isinstance(exc, OSError):
+                error = FatalSendError(f"could not write to the send log {log_path} ({exc}); nothing was sent")
+                error.report = report
+                raise error from exc
+            raise
     delivered = attempted = 0
     consecutive = 0  # failed messages in a row, not counting bad addresses
     takes_envelope = envelope_from is not None and _takes_envelope_from(active)
     finished = False
+    stopped: str | None = None  # what ended the run early, for its run_end record
     try:
         _open(active)
-        done = skip | already | bounced
-        waiting = [(row, b[3]) for row, b in enumerate(built, 1) if normalize_address(b[0]) not in done]
-        now = waiting if limit is None else waiting[:limit]  # the rest is left for a later run
         _check_size_limit(active, now)
         later = _size_issue(active, waiting[len(now) :])
         if later is not None:
@@ -592,6 +631,11 @@ def mail_merge(
             key = normalize_address(to)
             variant_label = variant if len(tpls) > 1 else None
             stop: FatalSendError | None = None
+            row_fields = {
+                "run_id": run_id,
+                "cc": _header_addresses(message, "Cc"),
+                "bcc": _header_addresses(message, "Bcc"),
+            }
             if key in skip or key in already or key in bounced:
                 if key in skip:
                     reason = "excluded"
@@ -609,7 +653,7 @@ def mail_merge(
                 message_id = str(message["Message-ID"])
                 if log is not None:  # on disk before the message goes out, so a crash leaves a trace
                     try:
-                        log.write(type="sending", to=to, variant=variant_label, message_id=message_id)
+                        log.write(type="sending", to=to, variant=variant_label, message_id=message_id, **row_fields)
                     except OSError as exc:
                         raise FatalSendError(
                             f"could not write to the send log {log_path} ({exc}); {to} was not sent the message"
@@ -625,6 +669,7 @@ def mail_merge(
                         status = "uncertain" if isinstance(exc, TransportError) else "failed"
                         code, text = _error_reply(exc)
                         result = Result(to, status, variant_label, message_id, str(exc), code, _enhanced_status(text))
+                        call.accepted = _accepted_by(active) if status == "failed" else None
                         stop = exc
                     call.result = result
                     if result.status in {"sent", "dry_run", "uncertain"}:  # an uncertain one most likely went out
@@ -645,7 +690,7 @@ def mail_merge(
                     report.results.append(result)
                     if log is not None:
                         try:
-                            _write(log, result, seed)
+                            _write(log, result, seed, **row_fields, **_accepted_field(call.accepted))
                         except OSError as exc:
                             call.log_failed = True
                             raise FatalSendError(
@@ -654,7 +699,7 @@ def mail_merge(
                             ) from exc
                 except BaseException:
                     if log is not None and not call.log_failed:  # e.g. Ctrl-C: record what may have happened
-                        _log_interrupted(log, active, call, Result(to, "", variant_label, message_id), seed)
+                        _log_interrupted(log, active, call, Result(to, "", variant_label, message_id), seed, row_fields)
                     raise
                 if progress is not None:
                     progress(result)
@@ -663,18 +708,23 @@ def mail_merge(
                 continue
             report.results.append(result)
             if log is not None:
-                _write(log, result, seed)
+                _write(log, result, seed, **row_fields)
             if progress is not None:
                 progress(result)
         finished = True
     except FatalSendError as exc:
         exc.report = report
+        stopped = str(exc)
+        raise
+    except BaseException:
+        stopped = "interrupted"
         raise
     finally:
         try:
             _close(active, report, finished)
         finally:
             if log is not None:
+                _end_run(log, run_id, report, stopped)
                 log.close()
     return report
 
@@ -685,7 +735,8 @@ def _error_reply(exc: BaseException) -> tuple[int | None, str]:
     return (code if isinstance(code, int) else None), _text(getattr(exc, "smtp_error", None) or "")
 
 
-def _write(log: SendLog, result: Result, seed: object) -> None:
+def _write(log: SendLog, result: Result, seed: object, **fields: object) -> None:
+    """Log one recipient's outcome; ``fields`` adds ``run_id``, ``cc``, ``bcc`` and ``accepted``."""
     log.write(
         to=result.to,
         status=result.status,
@@ -695,7 +746,115 @@ def _write(log: SendLog, result: Result, seed: object) -> None:
         smtp_code=result.smtp_code,
         enhanced_status=result.enhanced_status,
         seed=seed,
+        **fields,
     )
+
+
+def _header_addresses(message: EmailMessage, name: str) -> list[str]:
+    """The addresses (``addr_spec``) in a message's header, ``[]`` without one."""
+    return [address for _, address in getaddresses([str(v) for v in message.get_all(name, [])]) if address]
+
+
+def _accepted_by(transport: Transport) -> list[str] | None:
+    """The recipients the transport says took a message whose send raised, or None when it does not say."""
+    accepted = getattr(transport, "accepted", None)
+    return [str(a) for a in accepted] if isinstance(accepted, (list, tuple)) else None
+
+
+def _accepted_field(accepted: list[str] | None) -> dict[str, list[str]]:
+    return {} if accepted is None else {"accepted": accepted}
+
+
+def _run_header(
+    run_id: str,
+    tpls: Mapping[str, Template],
+    recipients: object,
+    records: Sequence[Mapping[str, object]],
+    excluded: set[str] | None,
+    *,
+    sender: str | None,
+    envelope_from: str | None,
+    transport: Transport,
+    options: Mapping[str, object],
+    planned: int,
+) -> dict[str, object]:
+    """The ``run`` record that starts a run in the send log: what decides who gets which message.
+
+    It names no recipient and has no ``status``, so readers of message
+    records skip it. Command-line arguments are left out, since they can
+    hold secrets.
+    """
+    from . import __version__
+
+    if isinstance(recipients, (str, Path)):
+        source = str(recipients)
+        try:
+            digest = hashlib.sha256(Path(recipients).read_bytes()).hexdigest()
+        except OSError:
+            digest = None
+    else:
+        source = type(recipients).__name__
+        digest = None
+    if digest is None:
+        canonical = json.dumps(list(records), sort_keys=True, ensure_ascii=False, default=str)
+        digest = hashlib.sha256(canonical.encode("utf-8", "backslashreplace")).hexdigest()
+    exclude = None
+    if excluded is not None:
+        listed = "\n".join(sorted(excluded)).encode("utf-8", "backslashreplace")
+        exclude = {"addresses": len(excluded), "sha256": hashlib.sha256(listed).hexdigest()}
+    config = getattr(transport, "config", None)
+    return {
+        "type": "run",
+        "run_id": run_id,
+        "version": __version__,
+        "pid": os.getpid(),
+        "templates": {name: template_sha256(tpl) for name, tpl in tpls.items()},
+        "data": {"source": source, "rows": len(records), "sha256": digest},
+        "exclude": exclude,
+        "sender": sender,
+        "envelope_from": envelope_from,
+        "transport": {
+            "type": type(transport).__name__,
+            "host": getattr(config, "host", None),
+            "port": getattr(config, "port", None),
+        },
+        "options": dict(options),
+        "planned": planned,
+    }
+
+
+def _end_run(log: SendLog, run_id: str | None, report: MergeReport, stopped: str | None) -> None:
+    """Write the ``run_end`` record: counts by status, skips by reason, and what stopped the run."""
+    if run_id is None:
+        return
+    counts: dict[str, int] = {}
+    skipped: dict[str, int] = {}
+    for result in report.results:
+        counts[result.status] = counts.get(result.status, 0) + 1
+        if result.status == "skipped":
+            skipped[result.detail] = skipped.get(result.detail, 0) + 1
+    try:
+        log.write(type="run_end", run_id=run_id, counts=counts, skipped=skipped, stopped=stopped)
+    except OSError as exc:
+        logger.warning("could not write the end of the run to %s: %s", log.path, exc)
+
+
+def _template_changes(last_run: Mapping[str, object] | None, tpls: Mapping[str, Template], path: Path) -> list[Issue]:
+    """Warnings for templates that differ from those the last run with this log sent."""
+    used = last_run.get("templates") if last_run is not None else None
+    if not isinstance(used, Mapping):
+        return []
+    return [
+        Issue(
+            None,
+            "warning",
+            f"template {name!r} differs from the one the last run with {path} used; people the log records "
+            "were sent the earlier version",
+            where="send log",
+        )
+        for name, tpl in tpls.items()
+        if used.get(name) != template_sha256(tpl)
+    ]
 
 
 def _open(transport: Transport) -> None:
@@ -939,6 +1098,7 @@ class _SendState:
     called: bool = False  # transport.send was called
     returned: bool = False  # transport.send returned
     result: Result | None = None  # _deliver produced the row's Result
+    accepted: list[str] | None = None  # the recipients who took the message; None when unknown
     log_failed: bool = False  # writing the outcome failed; the 'sending' record stands
 
 
@@ -963,15 +1123,19 @@ def _interrupted(transport: Transport, state: _SendState) -> tuple[str, str]:
     return "uncertain", maybe
 
 
-def _log_interrupted(log: SendLog, transport: Transport, state: _SendState, row: Result, seed: object) -> None:
+def _log_interrupted(
+    log: SendLog, transport: Transport, state: _SendState, row: Result, seed: object, fields: Mapping[str, object]
+) -> None:
     """Write the outcome of an interrupted row; a failure to write is logged, not raised."""
+    accepted = state.accepted
     if state.result is not None:  # the interrupt came between the send and its log record
         result = state.result
     else:
         status, detail = _interrupted(transport, state)
         result = dataclasses.replace(row, status=status, detail=detail)
+        accepted = None if status != "failed" else _accepted_by(transport) if state.called else []
     try:
-        _write(log, result, seed)
+        _write(log, result, seed, **fields, **_accepted_field(accepted))
     except OSError as exc:
         logger.warning("could not log that %s is %s: %s", result.to, result.status, exc)
 
@@ -1021,6 +1185,7 @@ def _deliver(
         code, text = _error_reply(exc)
         return Result(to, "uncertain", variant, message_id, str(exc), code, _enhanced_status(text)), False
     except PermanentSendError as exc:
+        state.accepted = _accepted_by(transport)
         code, text = _error_reply(exc)
         status = "bounced" if _bounced(code, text) else "failed"
         logger.warning("%s: %s: %s", status, to, exc)
@@ -1033,10 +1198,12 @@ def _deliver(
             f"the transport raised {_exception_text(exc)}; the message may or may not have been sent"
         ) from exc
     try:
-        recipients = {normalize_address(address) for address in _envelope(message)[1]}
+        envelope = _envelope(message)[1]
     except ValueError:  # several Resent- blocks; build_message never writes them
-        recipients = set()
-    refused = _refusals(returned, recipients)
+        envelope = []
+    refused = _refusals(returned, {normalize_address(address) for address in envelope})
+    missed = {normalize_address(address) for address in refused}
+    state.accepted = [address for address in envelope if normalize_address(address) not in missed]
     key = normalize_address(to)
     mine = {address: reply for address, reply in refused.items() if normalize_address(address) == key}
     if mine:  # a Cc or Bcc took it, but the person this row is for did not

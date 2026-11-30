@@ -4,8 +4,18 @@ import json
 
 import pytest
 
-from email_merge_tool import DataError, SMTPConfig, SMTPTransport, Template, mail_merge, read_log, sent_addresses
+from email_merge_tool import (
+    DataError,
+    FatalSendError,
+    SMTPConfig,
+    SMTPTransport,
+    Template,
+    mail_merge,
+    read_log,
+    sent_addresses,
+)
 from email_merge_tool.sendlog import RECOVERED, SendLog, _scan
+from email_merge_tool.templates import template_sha256
 
 TPL = Template(subject="Hello {first_name}", text="Dear {first_name},\nWelcome.\n")
 SENDER = "Study Team <team@example.org>"
@@ -158,3 +168,58 @@ def test_a_torn_tail_naming_nobody_in_an_old_log_is_left_alone(people, fake_smtp
     assert log.read_bytes() == before
     with pytest.raises(DataError, match="line 2 is damaged"):
         mail_merge(TPL, people, sender=SENDER, log_path=log, resume=True)  # the preview stops too
+
+
+def test_records_name_the_run_and_every_recipient(people, fake_smtp, tmp_path):
+    log = tmp_path / "log.jsonl"
+    tpl = Template(subject="Hi", text="t", headers={"Cc": "Lee <lee@example.org>", "Bcc": "archive@example.org"})
+    mail_merge(tpl, people[:2], sender=SENDER, dry_run=False, transport=gmail(), log_path=log)
+    records = list(read_log(log, all_records=True))
+    assert [r.get("type", "message") for r in records] == ["run", "sending", "message", "sending", "message", "run_end"]
+    run, sending, message = records[:3]
+    run_id = run["run_id"]
+    assert {r["run_id"] for r in records} == {run_id} and len(run_id) == 16
+    assert "to" not in run and "status" not in run
+    assert run["templates"] == {"default": template_sha256(tpl)}
+    assert run["data"] == {"source": "list", "rows": 2, "sha256": run["data"]["sha256"]}
+    assert run["transport"] == {"type": "SMTPTransport", "host": "smtp.gmail.com", "port": 465}
+    assert run["options"]["resume"] is False and run["planned"] == 2 and run["exclude"] is None
+    assert (sending["to"], sending["cc"], sending["bcc"]) == (
+        "ann@example.org",
+        ["lee@example.org"],
+        ["archive@example.org"],
+    )
+    assert message["accepted"] == ["ann@example.org", "archive@example.org", "lee@example.org"]
+    assert records[-1]["counts"] == {"sent": 2} and records[-1]["stopped"] is None
+    assert [r["to"] for r in read_log(log)] == ["ann@example.org", "bo@example.org"]  # message records only
+
+
+def test_the_run_end_says_what_stopped_the_run(people, fake_smtp, tmp_path):
+    import smtplib
+
+    log = tmp_path / "log.jsonl"
+    fake_smtp.failures = [None, smtplib.SMTPSenderRefused(550, b"5.4.5 Daily user sending limit exceeded", "t")]
+    with pytest.raises(FatalSendError):
+        mail_merge(TPL, people, sender=SENDER, dry_run=False, transport=gmail(), log_path=log)
+    end = list(read_log(log, all_records=True))[-1]
+    assert end["type"] == "run_end" and end["counts"] == {"sent": 1, "failed": 1}
+    assert "5.4.5" in end["stopped"]
+
+
+def test_a_changed_template_is_named_on_resume(people, fake_smtp, tmp_path):
+    log = tmp_path / "log.jsonl"
+    mail_merge(TPL, people, sender=SENDER, dry_run=False, transport=gmail(), log_path=log, limit=2)
+    same = mail_merge(TPL, people, sender=SENDER, log_path=log, resume=True)
+    assert not [i for i in same.issues if "differs" in i.message]
+    edited = Template(subject="Hello again {first_name}", text=TPL.text)
+    report = mail_merge(edited, people, sender=SENDER, log_path=log, resume=True)
+    assert [i.message for i in report.issues if "differs" in i.message] == [
+        f"template 'default' differs from the one the last run with {log} used; people the log records were "
+        "sent the earlier version"
+    ]
+
+
+def test_the_template_fingerprint_leaves_out_the_name():
+    renamed = Template(subject=TPL.subject, text=TPL.text, name="other")
+    assert template_sha256(renamed) == template_sha256(TPL)
+    assert template_sha256(Template(subject="Hello", text=TPL.text)) != template_sha256(TPL)

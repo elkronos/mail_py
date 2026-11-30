@@ -37,7 +37,8 @@ Dear {first_name},
   `sender=` to fall back on) or that holds two addresses fails validation.
 - The `Subject` must not be blank once its placeholders are filled in.
 - `Bcc` recipients get the message but the header is removed before sending, as
-  the SMTP standard requires. They are not hidden from the send log.
+  the SMTP standard requires. They are listed in the send log's `bcc` field,
+  and the preview shows the `Bcc` line.
 - `Sender` names the mailbox that sends when `From` is someone else,
   such as a department address you send on behalf of. It must be one valid
   address. The SMTP transport also uses it as the envelope sender, so bounces

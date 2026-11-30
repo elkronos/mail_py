@@ -5,9 +5,22 @@
 With `log_path=` (`--log`), every recipient considered in a real send gets one
 JSON line: `timestamp`, `to`, `status` (`sent`, `failed`, `bounced`,
 `uncertain` or `skipped`), `variant`, `message_id`, `detail`, `smtp_code`,
-`enhanced_status` and `seed`. `smtp_code` and `enhanced_status` hold the
-server's reply behind a failure or bounce, such as `550` and `"5.1.1"`, and
-are `null` otherwise. Lines are flushed and `fsync`-ed as they are written, so
+`enhanced_status`, `seed`, `run_id`, `cc` and `bcc`. `smtp_code` and
+`enhanced_status` hold the server's reply behind a failure or bounce, such as
+`550` and `"5.1.1"`, and are `null` otherwise. `cc` and `bcc` list the
+message's `Cc` and `Bcc` addresses, and `accepted` lists the recipients the
+server took (it is left out when that is unknown, as for `uncertain`): after
+a refused `To`, it shows which `Cc` or `Bcc` got the message anyway.
+
+Each run that sends starts with a `run` line and ends with a `run_end` line,
+both with the run's `run_id`. The `run` line records what decides who gets
+which message: the package version, a SHA-256 fingerprint of each template
+and of the data, the size and fingerprint of the exclusion list, the sender,
+the server, and the options (`seed`, `strata`, `weights`, `limit`, `resume`
+and the like); never a password or the command line. `run_end` counts the
+results by status and the skipped rows by reason, and says what stopped the
+run, if anything. On resume, the preview warns when a template differs from
+the one the last run used. Lines are flushed and `fsync`-ed as they are written, so
 the log survives a crash or power loss. Dry runs don't write to the log.
 
 Before each message goes out, the log gets a `sending` line (`"type":

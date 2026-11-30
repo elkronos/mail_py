@@ -280,3 +280,9 @@ def test_preview_shows_the_html_part_size(files, capsys):
     args = ["-t", str(files / "invite.txt"), "--html", str(files / "invite.html"), "-d", str(files / "people.csv")]
     assert main([*args, "--from", "t@example.org"]) == 0
     assert "(HTML part: 1.6 KB)" in capsys.readouterr().out
+
+
+def test_the_preview_shows_bcc(files, capsys):
+    (files / "invite.txt").write_text("Subject: Hi\nBcc: archive@example.org\n\nDear {first_name}\n", encoding="utf-8")
+    assert main(["-t", str(files / "invite.txt"), "-d", str(files / "people.csv"), "--from", "t@example.org"]) == 0
+    assert "Bcc: archive@example.org" in capsys.readouterr().out
