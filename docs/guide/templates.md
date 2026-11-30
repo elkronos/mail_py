@@ -91,6 +91,7 @@ and `List-Unsubscribe-Post` (use `list_unsubscribe=` and `--one-click`), and
 | `{first_name|there}` | the value, or `there` when the cell is empty |
 | `{email!url}` | the value percent-encoded for a link: `ann+news@x.org` gives `ann%2Bnews%40x.org` |
 | `{email!url|none}` | the same, with `none` (also encoded) when the cell is empty |
+| `{bio!raw}` | in an HTML body, the value as markup, not escaped (only for columns you wrote yourself; see [safety rules](#safety-rules-applied-at-render-time)) |
 | `{{first_name}}` | the literal text `{first_name}` |
 | `{{first_name|there}}` | the literal text `{first_name|there}` |
 | `p { margin: 0 }`, `a{color:red}` | unchanged (not placeholders) |
@@ -192,6 +193,9 @@ warnings are shown and the run goes on.
 | An HTML body without a text version whose generated text part is empty (see [text and HTML together](#text-and-html-together)) | warning |
 | Text and HTML bodies that use different placeholders (those in the subject excepted) | warning |
 | A body whose first line looks like a header, such as `Cc: ...` | warning |
+| A placeholder in a tag or attribute name, or `{field!raw}` inside a tag (when the template is created) | error |
+| A value that breaks a rule for where it stands in the HTML, such as a `javascript:` link (that row; see [safety rules](#safety-rules-applied-at-render-time)) | error |
+| A placeholder in an attribute without quotes, or in a script | warning |
 | An HTML part over 90 KB, which Gmail clips (see [deliverability](deliverability.md#message-size-and-clipping)) | warning |
 
 A text body that is blank next to an HTML body is treated as missing, so the
@@ -212,8 +216,36 @@ for issue in template.lint(load_recipients("subscribers.csv")):
 
 ## Safety rules applied at render time
 
-- **HTML bodies:** every substituted value is HTML-escaped (`<`, `>`, `&`,
-  quotes). The template's own markup is not touched.
+- **HTML bodies:** placeholders fill text and attribute values, never tag
+  or attribute names: `<div {attrs}>` or `<{tag}>` is an error when the
+  template is created. Every substituted value is HTML-escaped (`<`, `>`, `&`,
+  quotes), and checked for where it stands. A row whose value breaks a rule
+  fails validation, naming the placeholder and the value:
+    - a value at the start of a link, as in `href="{url}"` (also `action`,
+      `cite` and similar), must be an `http:`, `https:`, `mailto:` or `tel:`
+      URL; at the start of `src` (also `background` and `poster`), an
+      `http:`, `https:` or `cid:` URL. So `javascript:` and `data:` links,
+      and relative ones, are refused. Spaces, tabs and control characters
+      that browsers ignore are ignored here too, so `javascript:` with a
+      space before it or a tab inside it is caught.
+      An empty value is allowed, and so is any value after the start of the
+      link (`https://example.org/u/{id}`) or with `!url`;
+    - a value in an attribute without quotes, as in `<img alt={name}>`, may
+      not be empty or hold spaces, `=` or backquotes, which would add
+      attributes; quote the attribute (`alt="{name}"`) and any value fits.
+      Validation warns about unquoted attributes;
+    - a value inside a `style` attribute or a `<style>` element may hold only
+      letters, digits, spaces and `# . , % -`, enough for colors, sizes and
+      font names;
+    - a value in an `on...` attribute or a `<script>` element is escaped, and
+      validation warns: mail clients do not run scripts.
+
+    `{field!raw}` inserts the value without escaping, so a column can hold
+    markup such as `<b>new</b>`. It is allowed only in text, not inside a tag
+    or a `<style>`, and only for data you wrote yourself: a value from a form
+    or another person can then add any markup to the message. In text bodies,
+    subjects and headers `{field!raw}` is the same as `{field}`. The
+    template's own markup is not touched.
 - **Headers:** if a substituted value would put a line break into `Subject`,
   `To`, `From`, `Reply-To`, `Cc`, `Bcc`, `List-Unsubscribe` or any other
   header, that recipient fails validation. This blocks header injection (such

@@ -1,5 +1,6 @@
 import copy
 import dataclasses
+import html
 import io
 import pickle
 import re
@@ -611,3 +612,130 @@ def test_template_text_given_as_a_path_gets_a_hint():
         mail_merge("Subject: Hi {n}\n\nHello", [{"email": "a@example.org", "n": "Ann"}], sender="me@example.org")
     with pytest.raises(TemplateError, match="parse_template"):
         load_template("Subject: Hi\r\rHello")
+
+
+def _html(markup, **values):
+    """The HTML part of ``markup`` rendered with ``values``."""
+    tpl = Template(subject="s", html=markup + "<p>Some words of text here.</p>")
+    return tpl.render({"email": "a@x.org", **values}).html
+
+
+def test_unquoted_attribute_value_with_a_space_fails_the_row():
+    message = (
+        "{n} fills the unquoted attribute alt= of <img>, and 'x onerror=alert(1)' contains a space; "
+        'quote it in the template: alt="{n}"'
+    )
+    with pytest.raises(TemplateError, match=re.escape(message)):
+        _html('<img alt={n} src="https://x.org/a.png">', n="x onerror=alert(1)")
+    for value in ("", "a=b", "a`b", "a\tb"):
+        with pytest.raises(TemplateError, match="fills the unquoted attribute alt="):
+            _html('<img alt={n} src="https://x.org/a.png">', n=value)
+    assert _html("<td width={w}>x</td>", w="100").startswith("<td width=100>")
+    assert _html('<img alt={n} src="https://x.org/a.png">', n='Ann"<b>').startswith("<img alt=Ann&quot;&lt;b&gt; ")
+    quoted = _html('<img alt="{n}" src="https://x.org/a.png">', n="x onerror=alert(1)")
+    assert quoted.startswith('<img alt="x onerror=alert(1)" ')
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "javascript:alert(1)",
+        " JaVa\tscript:alert(1)",
+        "\x01javascript:x",
+        "data:text/html,x",
+        "/relative",
+        "//evil.example/x",
+        "www.example.org",
+    ],
+)
+def test_link_values_need_a_web_mail_or_phone_scheme(value):
+    link = r"\{u\} is the link in href= of <a>, and .* is not an http:, https:, mailto: or tel: URL"
+    with pytest.raises(TemplateError, match=link):
+        _html('<a href="{u}">x</a>', u=value)
+    with pytest.raises(TemplateError, match=r"is the address in src= of <img>, .* not an http:, https: or cid: URL"):
+        _html('<img src="{u}" alt="">', u=value)
+
+
+def test_link_values_that_pass():
+    for value in ("https://x.org/?a=1&b=2", "HTTP://x.org", "mailto:a@x.org", "tel:+15550100", ""):
+        assert _html('<a href="{u}">x</a>', u=value).startswith(f'<a href="{html.escape(value)}">')
+    assert _html('<img src="{u}" alt="">', u="cid:logo@x.org").startswith('<img src="cid:logo@x.org"')
+    with pytest.raises(TemplateError, match="src= of <img>"):
+        _html('<img src="{u}" alt="">', u="mailto:a@x.org")
+    # Later in a link a value is a path or query part, and !url encodes it as one.
+    assert _html('<a href="https://x.org/u/{u}">x</a>', u="javascript:1").startswith(
+        '<a href="https://x.org/u/javascript:1"'
+    )
+    assert _html('<a href="{u!url}">x</a>', u="javascript:1").startswith('<a href="javascript%3A1"')
+    assert _html("<a href={u}>x</a>", u="https://x.org").startswith("<a href=https://x.org>")
+    with pytest.raises(TemplateError, match="is the link in href="):
+        _html("<a href={u}>x</a>", u="javascript:alert(1)")
+
+
+def test_style_values_allow_colors_and_sizes_only():
+    filled = _html('<p style="color:{c}; width:{w}">x</p>', c="#ff0000", w="50%")
+    assert filled.startswith('<p style="color:#ff0000; width:50%">')
+    message = (
+        "{c} is inside a style, and 'red;background:url(//evil)' contains ';'; only letters, digits, spaces "
+        "and # . , % - are allowed there"
+    )
+    with pytest.raises(TemplateError, match=re.escape(message)):
+        _html('<p style="color:{c}">x</p>', c="red;background:url(//evil)")
+    with pytest.raises(TemplateError, match="contains '}'"):
+        _html("<style>p { color: {c} }</style><p>x</p>", c="red}</style><script>")
+    assert "color: blue" in _html("<style>p { color: {c} }</style><p>x</p>", c="blue")
+
+
+def test_raw_inserts_trusted_html_in_text_only():
+    t = Template(subject="Hi {n!raw}", text="Hi {n!raw}", html="<p>Hi {n!raw}, {n}</p>")
+    r = t.render({"email": "a@x.org", "n": "<b>Ann</b>"})
+    assert r.html == "<p>Hi <b>Ann</b>, &lt;b&gt;Ann&lt;/b&gt;</p>"
+    assert r.text == "Hi <b>Ann</b>" and r.subject == "Hi <b>Ann</b>"
+    assert t.fields == {"n"}
+    with pytest.raises(TemplateError, match="line break"):
+        t.render({"email": "a@x.org", "n": "a\nBcc: x@x.org"})  # header checks still apply
+    in_attribute = "template 'default': {n!raw} can only be used in text, not in the alt= attribute"
+    with pytest.raises(TemplateError, match=re.escape(in_attribute)):
+        Template(subject="s", html='<img alt="{n!raw}" src="https://x.org/a.png"><p>words</p>')
+    with pytest.raises(TemplateError, match="not in a <style> element"):
+        Template(subject="s", html="<style>{n!raw}</style><p>words</p>")
+
+
+@pytest.mark.parametrize(
+    ("markup", "message"),
+    [
+        ("<div {attrs}>z</div>", "{attrs} is inside the <div> tag but not in an attribute value"),
+        ('<a {name}="x">z</a>', "{name} is inside the <a> tag but not in an attribute value"),
+        ("<h{level}>z</h1>", "{level} is inside the <h{level}> tag but not in an attribute value"),
+        ("<{tag}>z", "{tag} is right after '<', where a tag name goes"),
+    ],
+)
+def test_placeholder_in_a_tag_or_attribute_name_is_refused(markup, message):
+    expected = f"template 'news': {message}; placeholders can fill text and attribute values only"
+    with pytest.raises(TemplateError, match=re.escape(expected)):
+        Template(subject="s", html=markup + "<p>words</p>", name="news")
+
+
+def test_lint_warns_about_unquoted_and_script_placeholders():
+    t = Template(
+        subject="s",
+        html=(
+            '<img alt={n} src="https://x.org/a.png"><a href="#" onclick="go({id})">x</a>'
+            '<script>var a = "{id}";</script><p>Some words here {n}</p>'
+        ),
+    )
+    notes = [issue.message for issue in t.lint()]
+    unquoted = (
+        '{n} fills the unquoted attribute alt= of <img>, so a value with a space fails its row; quote it: alt="{n}"'
+    )
+    assert unquoted in notes
+    assert "{id} is in the onclick= attribute of <a>; mail clients do not run scripts, and many remove them" in notes
+    assert "{id} is in a <script> element; mail clients do not run scripts, and many remove them" in notes
+    clean = Template(subject="s", html='<p title="{n}">{n} and more words</p>').lint()
+    assert not any("unquoted" in i.message or "script" in i.message for i in clean)
+
+
+def test_literal_raw_and_url_placeholders():
+    assert fill("{{x!raw}} {{x!url|y}} {x!raw}", {"x": "<b>"}, escape_html=True) == "{x!raw} {x!url|y} <b>"
+    assert placeholders("{{x!raw}} {y!raw|z} {w!url}") == {"y", "w"}
+    assert _html("<p>{{x!raw}}</p>") == "<p>{x!raw}</p><p>Some words of text here.</p>"

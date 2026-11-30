@@ -48,7 +48,17 @@ The plain-text part and the subject keep the raw text, which is correct for
 those contexts.
 
 Escaping applies to *values*. The template itself is trusted, so you can write
-any HTML you like in it.
+any HTML you like in it. Values are also checked for where they stand: a
+placeholder that starts a link, as in `<a href="{link}">`, must hold an
+`http:`, `https:`, `mailto:` or `tel:` URL, so a `javascript:` value fails
+that row before anything is sent. A value in an attribute without quotes may
+not hold spaces, and a value inside a style only letters, digits, spaces and
+`# . , % -`. Placeholders cannot be tag or attribute names.
+
+To put markup from a column into the message, such as a paragraph you wrote
+with `<b>` in it, write `{intro!raw}`: the value is inserted as it is, in text
+only. Use it only for columns you wrote yourself, never for data that others
+typed. See [safety rules](../guide/templates.md#safety-rules-applied-at-render-time).
 
 ## CLI equivalent
 

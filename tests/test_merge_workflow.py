@@ -176,6 +176,18 @@ def test_single_template_name_is_recorded(people, fake_smtp, tmp_path):
         mail_merge([TPL, TPL], people, sender=SENDER, seed=1)
 
 
+def test_unsafe_html_value_fails_only_its_row(people):
+    tpl = Template(subject="Hi", html='<p>Hello {first_name}, <a href="{link}">your page</a></p>')
+    rows = [dict(p, link=f"https://example.org/p/{p['id']}") for p in people]
+    rows[1]["link"] = "javascript:alert(document.cookie)"
+    with pytest.raises(DataError) as info:
+        mail_merge(tpl, rows, sender=SENDER)
+    assert [issue.row for issue in info.value.issues] == [2]
+    assert "{link} is the link in href= of <a>" in str(info.value) and "nothing was sent" in str(info.value)
+    rows[1]["link"] = "https://example.org/p/2"
+    assert mail_merge(tpl, rows, sender=SENDER).count("dry_run") == 4
+
+
 def test_outlook_uses_starttls_on_587(fake_smtp, people):
     t = SMTPTransport(SMTPConfig.from_service("outlook", "me@outlook.com", "pw"))
     mail_merge(TPL, people[:1], sender="me@outlook.com", dry_run=False, transport=t)

@@ -13,20 +13,29 @@ Placeholder syntax
   fallback as ``{field!url|fallback}``. In a ``list_unsubscribe`` value every
   placeholder is encoded this way, except one right after ``<`` or
   ``<mailto:``, which holds the URL or the address itself.
+* ``{field!raw}`` inserts the value into an HTML body without escaping it, as
+  markup. It is for columns you wrote yourself, and only in text, not inside
+  a tag. In text bodies, subjects and headers it is the same as ``{field}``.
 * ``{{field}}`` produces a literal ``{field}`` in the output, and
   ``{{field|fallback}}`` a literal ``{field|fallback}``.
 * Any other brace (for example CSS such as ``p { margin: 0 }``) is left alone,
   so HTML templates with inline styles work without escaping.
 
-In HTML bodies every substituted value is HTML-escaped, so a recipient whose
-name is ``<script>`` cannot inject markup. Header values (Subject, Reply-To,
-...) are rejected if a substituted value contains a line break, which blocks
-header injection, or another control or bidirectional control character.
+In HTML bodies placeholders fill text and attribute values only, never tag or
+attribute names. Every substituted value is HTML-escaped, so a recipient whose
+name is ``<script>`` cannot add markup, and checked for where it stands: a
+value at the start of a link (``href="{url}"``) must be an ``http:``,
+``https:``, ``mailto:`` or ``tel:`` URL, a value in an unquoted attribute may
+not hold spaces, and a value in a style holds only letters, digits, spaces and
+``# . , % -``. Header values (Subject, Reply-To, ...) are rejected if a
+substituted value contains a line break, which blocks header injection, or
+another control or bidirectional control character.
 """
 
 from __future__ import annotations
 
 import difflib
+import functools
 import hashlib
 import html
 import itertools
@@ -41,7 +50,7 @@ from email.header import decode_header, make_header
 from html.parser import HTMLParser
 from pathlib import Path
 from types import MappingProxyType
-from typing import IO, Any, Literal
+from typing import IO, Any, Literal, NamedTuple
 
 from .data import Issue, _parse_mailbox
 from .errors import EmailMergeError
@@ -62,11 +71,11 @@ __all__ = [
     "template_sha256",
 ]
 
-# {name}, {name|fallback}, {name!url} or {name!url|fallback}; the same in
-# double braces is the literal text.
+# {name}, {name|fallback}, and either with a conversion: {name!url},
+# {name!raw|fallback}; the same in double braces is the literal text.
 _PLACEHOLDER = re.compile(
-    r"\{\{(?P<literal>[A-Za-z_]\w*(?:!url)?(?:\|[^{}\r\n]*)?)\}\}"
-    r"|\{(?P<name>[A-Za-z_]\w*)(?P<url>!url)?(?:\|(?P<fallback>[^{}\r\n]*))?\}"
+    r"\{\{(?P<literal>[A-Za-z_]\w*(?:!(?:url|raw))?(?:\|[^{}\r\n]*)?)\}\}"
+    r"|\{(?P<name>[A-Za-z_]\w*)(?:!(?P<conv>url|raw))?(?:\|(?P<fallback>[^{}\r\n]*))?\}"
 )
 
 # File name suffixes of HTML templates; any other file is plain text.
@@ -215,7 +224,7 @@ def _is_header_name(name: str) -> bool:
 def placeholders(text: str | None) -> set[str]:
     """Names of the ``{field}`` placeholders in ``text`` (escaped ``{{x}}`` excluded).
 
-    ``{field|fallback}`` and ``{field!url}`` count as ``field``.
+    ``{field|fallback}``, ``{field!url}`` and ``{field!raw}`` count as ``field``.
     """
     if not text:
         return set()
@@ -235,7 +244,9 @@ def fill(text: str, values: Mapping[str, object], *, escape_html: bool = False) 
     ``{field|fallback}`` is replaced with ``fallback`` when the value is
     empty, ``None`` or only whitespace, and ``{field!url}`` with the value
     percent-encoded (every character except letters, digits and ``_.-~``).
-    With ``escape_html``, values and fallbacks are HTML-escaped.
+    With ``escape_html``, values and fallbacks are HTML-escaped, except those
+    of ``{field!raw}``. Unlike :meth:`Template.render`, this does not check
+    where in the HTML a value goes.
 
     Raises:
         TemplateError: if a placeholder has no entry in ``values``.
@@ -254,9 +265,9 @@ def _substitute(match: re.Match[str], values: Mapping[str, object], *, escape_ht
     value = "" if value is None else str(value)
     if fallback is not None and not value.strip():
         value = fallback
-    if url or match["url"]:
+    if url or match["conv"] == "url":
         value = urllib.parse.quote(value, safe="")
-    return html.escape(value) if escape_html else value
+    return html.escape(value) if escape_html and match["conv"] != "raw" else value
 
 
 def _fill_list_unsubscribe(text: str, values: Mapping[str, object]) -> str:
@@ -480,8 +491,224 @@ def _link_fields(text: str | None) -> set[str]:
         return set()
     found: set[str] = set()
     for link in _LINK.finditer(text):
-        found |= {m["name"] for m in _PLACEHOLDER.finditer(link.group()) if m["name"] and not m["url"]}
+        found |= {m["name"] for m in _PLACEHOLDER.finditer(link.group()) if m["name"] and m["conv"] != "url"}
     return found
+
+
+class _Context(NamedTuple):
+    """Where a placeholder stands in an HTML body."""
+
+    kind: str  # "text", "attr", "css" (a style), "script" or "tag" (inside a tag, outside any value)
+    tag: str = ""  # the element, lower case; "" right after "<"
+    attr: str = ""  # the attribute holding the placeholder, lower case
+    quote: str | None = None  # the attribute value's quote character, None when unquoted
+    at_start: bool = False  # only spaces come before it in the attribute value
+
+
+_TEXT = _Context("text")
+
+# Attributes whose value is a link a reader follows, and those that load a file.
+_LINK_ATTRIBUTES = frozenset({"href", "action", "formaction", "cite", "longdesc", "xlink:href"})
+_SOURCE_ATTRIBUTES = frozenset({"src", "background", "poster", "lowsrc", "dynsrc"})
+_LINK_SCHEMES = ("http", "https", "mailto", "tel")
+_SOURCE_SCHEMES = ("http", "https", "cid")
+
+# One attribute of a start tag: its name, then a double-quoted, single-quoted or unquoted value.
+_ATTRIBUTE = re.compile(r"""([^\s"'>/=]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+)))?""")
+
+# What a filled unquoted attribute value may hold, and what a value inside a style may hold.
+_UNQUOTED_VALUE = re.compile(r"[^\s\"'=<>`]+")
+_STYLE_CHARACTER = re.compile(r"[^\w\s#.,%-]")
+
+# Characters a browser removes from the ends of a URL, and those it removes everywhere in it.
+_URL_PADDING = "".join(map(chr, range(0x21)))
+_URL_SCHEME = re.compile(r"([A-Za-z][A-Za-z0-9+.-]*):")
+
+
+class _TagScanner(HTMLParser):
+    """The start tags of an HTML body and the content of its ``<style>`` and ``<script>`` elements, by offset."""
+
+    def __init__(self, markup: str) -> None:
+        super().__init__(convert_charrefs=False)
+        self._scan_lines = [0, *(match.end() for match in re.finditer("\n", markup))]
+        self.scan_tags: list[tuple[int, int, str, str]] = []  # start, end, tag name, the tag as written
+        self.scan_content: list[tuple[int, int, str]] = []  # start, end and tag of <style>/<script> content
+        self.scan_open: tuple[str, int] | None = None  # an open <style> or <script>, and where its content starts
+
+    def _offset(self) -> int:
+        line, column = self.getpos()
+        return self._scan_lines[line - 1] + column
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        start = self._offset()
+        written = self.get_starttag_text() or ""
+        self.scan_tags.append((start, start + len(written), tag, written))
+        if tag in ("style", "script") and self.scan_open is None:
+            self.scan_open = (tag, start + len(written))
+
+    def handle_endtag(self, tag: str) -> None:
+        if self.scan_open is not None and tag == self.scan_open[0]:
+            self.scan_content.append((self.scan_open[1], self._offset(), tag))
+            self.scan_open = None
+
+
+@functools.lru_cache(maxsize=128)
+def _html_contexts(markup: str) -> Mapping[int, _Context]:
+    """Where each placeholder of an HTML body stands, keyed by the offset of its match.
+
+    Placeholders missing from the result, as for markup the parser cannot
+    read, are in text.
+    """
+    scanner = _TagScanner(markup)
+    try:
+        scanner.feed(markup)
+        scanner.close()
+    except Exception:  # noqa: BLE001 - unreadable markup: every value is escaped as text
+        return {}
+    if scanner.scan_open is not None:
+        scanner.scan_content.append((scanner.scan_open[1], len(markup), scanner.scan_open[0]))
+    contexts: dict[int, _Context] = {}
+    for match in _PLACEHOLDER.finditer(markup):
+        if not match["name"]:
+            continue
+        position = match.start()
+        context = _TEXT
+        if markup.endswith(("<", "</"), 0, position):
+            context = _Context("tag")
+        for start, end, tag, written in scanner.scan_tags:
+            if start <= position < end:
+                context = _attribute_context(written, position - start, tag)
+                break
+        for start, end, tag in scanner.scan_content:
+            if start <= position < end:
+                context = _Context("css" if tag == "style" else "script", tag)
+        contexts[position] = context
+    return contexts
+
+
+def _attribute_context(written: str, position: int, tag: str) -> _Context:
+    """Where a placeholder at ``position`` in the start tag ``written`` stands."""
+    name_end = re.match(r"<\s*[^\s/>]*", written)
+    for attribute in _ATTRIBUTE.finditer(written, name_end.end() if name_end else 1):
+        for group, quote in ((2, '"'), (3, "'"), (4, None)):
+            start = attribute.start(group)
+            if start != -1 and start <= position < attribute.end(group):
+                name = attribute.group(1).lower()
+                kind = "script" if name.startswith("on") else "css" if name == "style" else "attr"
+                return _Context(kind, tag, name, quote, not written[start:position].strip())
+    return _Context("tag", tag)
+
+
+def _html_placeholders(markup: str) -> list[tuple[re.Match[str], _Context]]:
+    """Each placeholder of an HTML body (literals left out) and where it stands."""
+    contexts = _html_contexts(markup)
+    return [(m, contexts.get(m.start(), _TEXT)) for m in _PLACEHOLDER.finditer(markup) if m["name"]]
+
+
+def _check_html_placeholders(markup: str, label: str) -> None:
+    """Refuse placeholders that no value could fill safely: inside a tag but outside values, or ``!raw`` there.
+
+    Raises:
+        TemplateError: naming the placeholder and the tag.
+    """
+    for match, context in _html_placeholders(markup):
+        placeholder = match.group()
+        if context.kind == "tag":
+            where = (
+                f"inside the <{context.tag}> tag but not in an attribute value"
+                if context.tag
+                else "right after '<', where a tag name goes"
+            )
+            raise TemplateError(
+                f"{label}: {placeholder} is {where}; placeholders can fill text and attribute values only"
+            )
+        if match["conv"] == "raw" and context.kind != "text":
+            where = f"the {context.attr}= attribute" if context.attr else f"a <{context.tag}> element"
+            raise TemplateError(f"{label}: {placeholder} can only be used in text, not in {where}")
+
+
+def _url_scheme(value: str) -> str:
+    """The scheme a browser reads from a URL, in lower case, or ``""`` for a relative URL."""
+    cleaned = re.sub(r"[\t\n\r]", "", value).strip(_URL_PADDING)
+    match = _URL_SCHEME.match(cleaned)
+    return match.group(1).lower() if match else ""
+
+
+def _value_problem(match: re.Match[str], value: str, context: _Context) -> str:
+    """Why ``value`` cannot fill the placeholder ``match`` where it stands in an HTML body, or ``""``."""
+    placeholder = match.group()
+    where = f"{context.attr}= of <{context.tag}>"
+    if context.kind == "attr" and context.at_start and match["conv"] != "url" and value.strip():
+        link = context.attr in _LINK_ATTRIBUTES
+        schemes = _LINK_SCHEMES if link else _SOURCE_SCHEMES if context.attr in _SOURCE_ATTRIBUTES else ()
+        if schemes and _url_scheme(value) not in schemes:
+            named = ", ".join(f"{scheme}:" for scheme in schemes[:-1]) + f" or {schemes[-1]}:"
+            return (
+                f"{placeholder} is the {'link' if link else 'address'} in {where}, and {value!r} is not an {named} URL"
+            )
+    if context.kind == "css":
+        bad = _STYLE_CHARACTER.search(value)
+        if bad:
+            return (
+                f"{placeholder} is inside a style, and {value!r} contains {bad.group()!r}; only letters, digits, "
+                "spaces and # . , % - are allowed there"
+            )
+    if context.kind in ("attr", "css") and context.attr and context.quote is None:
+        filled = html.escape(value)
+        if not _UNQUOTED_VALUE.fullmatch(filled):
+            bad = re.search(r"[\s=<>`]", filled)
+            reason = (
+                "is empty"
+                if bad is None
+                else "contains a space"
+                if bad.group() == " "
+                else ("contains whitespace" if bad.group().isspace() else f"contains {bad.group()!r}")
+            )
+            return (
+                f"{placeholder} fills the unquoted attribute {where}, and {value!r} {reason}; quote it in the "
+                f'template: {context.attr}="{placeholder}"'
+            )
+    return ""
+
+
+def _fill_html(markup: str, values: Mapping[str, object]) -> str:
+    """Fill an HTML body: each value is HTML-escaped and checked for where it stands.
+
+    ``{field!raw}`` values are inserted as they are (the template only allows
+    them in text).
+
+    Raises:
+        TemplateError: a placeholder has no value, or a value is not allowed
+            where it stands (see :func:`_value_problem`).
+    """
+    contexts = _html_contexts(markup)
+
+    def repl(match: re.Match[str]) -> str:
+        value = _substitute(match, values, escape_html=False)
+        if match["literal"] is not None or match["conv"] == "raw":
+            return value
+        problem = _value_problem(match, value, contexts.get(match.start(), _TEXT))
+        if problem:
+            raise TemplateError(problem)
+        return html.escape(value)
+
+    return _PLACEHOLDER.sub(repl, markup)
+
+
+def _html_value_issues(markup: str, where: str) -> list[Issue]:
+    """Warnings about placeholders in unquoted attributes and in scripts."""
+    notes = []
+    for match, context in _html_placeholders(markup):
+        placeholder = match.group()
+        if context.kind in ("attr", "css") and context.quote is None:
+            notes.append(
+                f"{placeholder} fills the unquoted attribute {context.attr}= of <{context.tag}>, so a value with a "
+                f'space fails its row; quote it: {context.attr}="{placeholder}"'
+            )
+        elif context.kind == "script":
+            inside = f"the {context.attr}= attribute of <{context.tag}>" if context.attr else "a <script> element"
+            notes.append(f"{placeholder} is in {inside}; mail clients do not run scripts, and many remove them")
+    return [Issue(None, "warning", note, where=where) for note in dict.fromkeys(notes)]
 
 
 @dataclass(frozen=True)
@@ -515,7 +742,9 @@ class Template:
     Args:
         subject: Subject line; may contain placeholders.
         text: Plain-text body; may contain placeholders.
-        html: HTML body; may contain placeholders (values are HTML-escaped).
+        html: HTML body; may contain placeholders in text and attribute
+            values. Values are HTML-escaped and checked for where they stand
+            (see the module documentation); ``{field!raw}`` inserts markup.
         headers: Headers other than Subject: :data:`ADDRESS_HEADERS`,
             :data:`EXTRA_HEADERS` such as ``Feedback-ID``, and any ``X-``
             header; may contain placeholders.
@@ -565,6 +794,8 @@ class Template:
             raise TemplateError(f"template {name!r} has an empty subject")
         if html is not None and text is not None and not text.strip():
             text = None  # generated from the HTML, instead of an empty text part
+        if html is not None:
+            _check_html_placeholders(html, f"template {name!r}")
         html_blank = html is not None and not _shows_content(html)
         if (text is None or not text.strip()) and (html is None or html_blank):
             raise TemplateError(f"template {name!r} has an empty body")
@@ -648,6 +879,7 @@ class Template:
                 issues += _brace_issues(text, columns, where)
         if self.html is not None:
             issues += _html_issues(self.html, where)
+            issues += _html_value_issues(self.html, where)
             if self.text is None and not html_to_text(self.html).strip():
                 note = (
                     "the plain-text part made from the HTML body is empty; add a text version, or check for an "
@@ -717,8 +949,9 @@ class Template:
         Raises:
             TemplateError: if a placeholder has no value, the recipient address
                 is missing, a header would contain a line break or another
-                control or bidirectional control character, or the subject is
-                blank.
+                control or bidirectional control character, the subject is
+                blank, or an HTML value is not allowed where it stands (such
+                as a ``javascript:`` link).
         """
         if to_field not in record or not str(record[to_field] or "").strip():
             raise TemplateError(f"record has no value in the address column {to_field!r}")
@@ -729,7 +962,7 @@ class Template:
             _check_header_value(name, value)
         if not subject.strip():
             raise TemplateError("the Subject is empty once the placeholders are filled in")
-        html_body = fill(self.html, record, escape_html=True) if self.html is not None else None
+        html_body = _fill_html(self.html, record) if self.html is not None else None
         if self.text is not None:
             text_body = fill(self.text, record, escape_html=False)
             if not text_body.strip() and html_body is not None:
