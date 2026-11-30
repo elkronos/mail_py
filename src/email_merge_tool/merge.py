@@ -32,6 +32,7 @@ from .templates import (
     Template,
     TemplateError,
     _check_header_value,
+    _fill_header,
     _fill_list_unsubscribe,
     _list_unsubscribe_size,
     _without_fallback,
@@ -453,7 +454,7 @@ def mail_merge(
         try:
             rendered = tpls[variant].render(record, to_field=to_field)
             if extra:
-                filled = {name: fill(value, record) for name, value in extra.items()}
+                filled = {name: _fill_header(name, value, record) for name, value in extra.items()}
                 for name, value in filled.items():
                     _check_header_value(name, value)
                 rendered = dataclasses.replace(rendered, headers={**rendered.headers, **filled})

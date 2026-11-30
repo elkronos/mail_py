@@ -203,6 +203,22 @@ def test_bcc_is_delivered_but_not_transmitted(server, people, sleeps):
     assert delivery.message["Cc"] == "lee@example.org" and delivery.message["Bcc"] is None
 
 
+def test_display_name_with_commas_cannot_add_recipients(server, people, sleeps):
+    tpl = Template(subject="s", text="t", headers={"Cc": "{advisor_name} <{advisor_email}>"})
+    rows = [
+        {
+            "email": "stud@example.org",
+            "advisor_name": "spam1@evil.example, spam2@evil.example,",
+            "advisor_email": "adv@example.org",
+        }
+    ]
+    report = send(server, rows, template=tpl)
+    assert report.sent == 1
+    (delivery,) = server.delivered
+    assert delivery.rcpt_tos == ["stud@example.org", "adv@example.org"]
+    assert [a.addr_spec for a in delivery.message["Cc"].addresses] == ["adv@example.org"]
+
+
 def test_data_4xx_is_retried(server, people, sleeps, tmp_path):
     server.data = ["451 4.3.0 Try again later"]
     report = send(server, people[:1], tmp_path=tmp_path)

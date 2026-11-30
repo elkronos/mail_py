@@ -40,7 +40,7 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any
 
-from .data import Issue
+from .data import Issue, _parse_mailbox
 from .errors import EmailMergeError
 
 __all__ = [
@@ -72,6 +72,10 @@ _LINK = re.compile(r"https?://[^\s\"'<>]*", re.IGNORECASE)
 # "+" reads as a space, "&" and "#" end a query parameter, "?" and "%" are
 # syntax, and whitespace or quotes end the link early.
 _URL_UNSAFE = re.compile(r"[\s\"#%&'+<>?]")
+
+# RFC 5322 specials: a display name holding one of these must be quoted
+# (the rule email.utils.formataddr follows).
+_SPECIALS = re.compile(r'[][\\()<>@,:;".]')
 
 #: Address headers a template may set. Each value is checked as addresses.
 ADDRESS_HEADERS = ("From", "Sender", "Reply-To", "Cc", "Bcc")
@@ -261,6 +265,129 @@ def _fill_list_unsubscribe(text: str, values: Mapping[str, object]) -> str:
         return _substitute(match, values, escape_html=False, url=not raw)
 
     return _PLACEHOLDER.sub(repl, text)
+
+
+def _address_entries(text: str) -> list[str]:
+    """Split an address header template at the commas between its entries.
+
+    Commas inside ``"..."``, ``(...)`` and ``<...>`` do not split, and
+    placeholders are taken as a whole, so their values cannot add an entry.
+    """
+    entries: list[str] = []
+    start = depth = position = 0
+    quoted = angle = False
+    while position < len(text):
+        match = _PLACEHOLDER.match(text, position)
+        if match:
+            position = match.end()
+            continue
+        char = text[position]
+        if quoted or depth:
+            if char == "\\":
+                position += 1
+            elif quoted and char == '"':
+                quoted = False
+            elif depth and char == "(":
+                depth += 1
+            elif depth and char == ")":
+                depth -= 1
+        elif char == '"':
+            quoted = True
+        elif char == "(":
+            depth = 1
+        elif char == "<":
+            angle = True
+        elif char == ">":
+            angle = False
+        elif char == "," and not angle:
+            entries.append(text[start:position])
+            start = position + 1
+        position += 1
+    entries.append(text[start:])
+    return entries
+
+
+def _fill_address_entry(entry: str, values: Mapping[str, object]) -> str:
+    """Fill one address entry, quoting each value for where it stands.
+
+    Inside ``"..."`` a value has ``\\`` and ``"`` escaped, inside a ``(...)``
+    comment ``\\``, ``(`` and ``)``, and inside ``<...>`` it is inserted as it
+    is. Elsewhere it is part of the display name, and is quoted when it holds
+    a character that has a meaning in an address, such as ``,`` or ``<``.
+    """
+    parts: list[str] = []
+    depth = position = 0
+    quoted = angle = False
+    while position < len(entry):
+        match = _PLACEHOLDER.match(entry, position)
+        if match:
+            value = _substitute(match, values, escape_html=False)
+            if match["literal"] is None:
+                if quoted:
+                    value = re.sub(r'(["\\])', r"\\\1", value)
+                elif depth:
+                    value = re.sub(r"([()\\])", r"\\\1", value)
+                elif not angle and _SPECIALS.search(value):
+                    value = '"' + re.sub(r'(["\\])', r"\\\1", value) + '"'
+            parts.append(value)
+            position = match.end()
+            continue
+        char = entry[position]
+        parts.append(char)
+        if (quoted or depth) and char == "\\" and position + 1 < len(entry):
+            parts.append(entry[position + 1])
+            position += 1
+        elif quoted:
+            quoted = char != '"'
+        elif depth:
+            depth += {"(": 1, ")": -1}.get(char, 0)
+        elif char == '"':
+            quoted = True
+        elif char == "(":
+            depth = 1
+        elif char in "<>":
+            angle = char == "<"
+        position += 1
+    return "".join(parts)
+
+
+def _fill_addresses(text: str, values: Mapping[str, object], *, header: str = "the address header") -> str:
+    """Fill an address header such as ``Cc: {advisor_name} <{advisor_email}>``.
+
+    An entry that is one placeholder on its own (``{advisor}``) is filled as it
+    is and may hold several addresses. In any other entry each value is quoted
+    for where it stands (see :func:`_fill_address_entry`), and the entry must
+    then be exactly one mailbox, so a value such as ``Lee, Ann`` or
+    ``x@x.org>, <y@y.org`` cannot add a recipient. Entries that come out empty
+    are left out.
+
+    Raises:
+        TemplateError: a placeholder has no value, or an entry does not give
+            one address.
+    """
+    filled_entries: list[str] = []
+    for entry in _address_entries(text):
+        entry = entry.strip(" \t")
+        whole = _PLACEHOLDER.fullmatch(entry)
+        if whole is not None and whole["name"]:
+            filled = _substitute(whole, values, escape_html=False)  # checked as an address list later
+        else:
+            filled = _fill_address_entry(entry, values).strip(" \t")
+            mailbox, reason = _parse_mailbox(filled) if filled.strip() else (True, "")
+            if mailbox is None:
+                raise TemplateError(
+                    f"invalid address in {header}: {entry!r} gives {filled!r}, which is not one address ({reason})"
+                )
+        if filled.strip():
+            filled_entries.append(filled)
+    return ", ".join(filled_entries)
+
+
+def _fill_header(name: str, text: str, values: Mapping[str, object]) -> str:
+    """Fill a header value: address headers with :func:`_fill_addresses`, others with :func:`fill`."""
+    if name in ADDRESS_HEADERS:
+        return _fill_addresses(text, values, header=name)
+    return fill(text, values)
 
 
 def _list_unsubscribe_size(text: str) -> int:
@@ -460,7 +587,7 @@ class Template:
             raise TemplateError(f"record has no value in the address column {to_field!r}")
         to = str(record[to_field]).strip()
         subject = fill(self.subject, record, escape_html=False)
-        headers = {k: fill(v, record, escape_html=False) for k, v in self.headers.items()}
+        headers = {k: _fill_header(k, v, record) for k, v in self.headers.items()}
         for name, value in [("To", to), ("Subject", subject), *headers.items()]:
             _check_header_value(name, value)
         if not subject.strip():

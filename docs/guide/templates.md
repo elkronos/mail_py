@@ -148,6 +148,16 @@ fully predictable in a dry run.
   is allowed, and so are the left-to-right and right-to-left marks that text
   in Arabic or Hebrew needs. A value holding RFC 2047 encoded words
   (`=?utf-8?q?...?=`) is checked again as mail clients will decode it.
+- **Address headers:** in `From`, `Sender`, `Reply-To`, `Cc` and `Bcc`, a
+  value used as a display name is quoted when it holds a comma, quote, `<`,
+  `@` or another character with a meaning in an address, so
+  `Cc: {advisor_name} <{advisor_email}>` stays one recipient even when the
+  name is `Lee, Ann` or `spam@evil.example,`. Inside `"..."` or `(...)` a
+  value is escaped instead, and inside `<...>` it is inserted as it is. Each
+  entry must then be exactly one address, or the row fails validation. An
+  entry that is a placeholder on its own (`Cc: {advisor_email}`) may hold
+  several addresses separated by commas, and an entry that comes out empty is
+  left out.
 - **Non-ASCII:** subjects, names and bodies in any language are encoded per
   RFC 2047 and RFC 6532, and verified by a round-trip test. See
   [how messages are encoded](#how-messages-are-encoded).

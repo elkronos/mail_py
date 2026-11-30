@@ -2,6 +2,7 @@ import copy
 import dataclasses
 import pickle
 import re
+from email import policy
 
 import pytest
 
@@ -233,3 +234,30 @@ def test_lint_warns_about_link_values_that_need_url_encoding():
         "the link, such as row 2: 'Bo Chen'; write {name!url} to percent-encode the value",
     ]
     assert t.lint() == [] and t.lint([rows[0], rows[2]]) == []
+
+
+def test_display_name_values_are_quoted_in_address_headers():
+    def header(header_name, template, **values):
+        tpl = Template(subject="s", text="t", headers={header_name: template})
+        value = tpl.render({"email": "s@example.org", **values}).headers[header_name]
+        parsed = policy.default.header_factory(header_name, value)
+        return value, [(a.display_name, a.addr_spec) for a in parsed.addresses]
+
+    spam = "spam1@evil.org, spam2@evil.org,"
+    assert header("Cc", "{advisor_name} <{advisor_email}>", advisor_name=spam, advisor_email="adv@example.org") == (
+        '"spam1@evil.org, spam2@evil.org," <adv@example.org>',
+        [(spam, "adv@example.org")],
+    )
+    assert header("From", "{name} <lab@example.org>", name="Lee, Ann")[1] == [("Lee, Ann", "lab@example.org")]
+    boss = 'Ann "The Boss" Lee'
+    assert header("Reply-To", "{name} <r@example.org>", name=boss)[1] == [(boss, "r@example.org")]
+    assert header("Reply-To", '"{name}" <r@example.org>', name=boss)[1] == [(boss, "r@example.org")]
+    assert header("Cc", "Lab ({note}) <lab@example.org>, {extra}", note="a) b, (c", extra="")[1] == [
+        ("Lab", "lab@example.org")
+    ]
+    many = "Prof. Lee <lee@example.org>, dean@example.org"  # a lone placeholder may hold a list
+    assert header("Cc", "{advisor}", advisor=many)[1] == [("Prof. Lee", "lee@example.org"), ("", "dean@example.org")]
+    with pytest.raises(TemplateError, match=r"invalid address in Cc: 'Adv <\{a\}>' gives .*, which is not one address"):
+        header("Cc", "Adv <{a}>", a="x@example.org>, <evil@evil.org")
+    with pytest.raises(TemplateError, match="invalid address in Cc: '{user}@example.org' gives"):
+        header("Cc", "{user}@example.org", user="a@evil.org, b")

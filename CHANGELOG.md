@@ -49,6 +49,7 @@
 - Non-ASCII attachment names too long for one header line, such as 120 Chinese characters, are written as RFC 2231 pieces. They used to fail the row with "Content-Disposition must be ASCII".
 - A subject containing text that looks like an RFC 2047 encoded word, such as `Use =?utf-8?q?x?= in your filter`, is shown as written. Mail clients used to decode it and show `Use x in your filter`.
 - Placeholder values in `list_unsubscribe` are percent-encoded, so `ann+news@example.org` no longer reaches the unsubscribe page as `ann news@example.org`, and a value such as `1>, <mailto:attacker@example.org>` can no longer add a URI to the header. A placeholder right after `<` or `<mailto:` still holds a whole URL or address, and a row whose value adds a URI fails validation.
+- A display-name placeholder in an address header can no longer add recipients. With `Cc: {advisor_name} <{advisor_email}>`, a name such as `spam1@evil.example, spam2@evil.example,` used to send the message to those addresses too; values are now quoted or escaped for where they stand, and each entry must give exactly one address. A name with a comma, such as `Lee, Ann`, now works in `From`, and quotes in a name are kept.
 
 ### Changed
 - Attachments with an extension outside the tool's table, such as `.c` or `.py`, are sent as `application/octet-stream`. Their type used to come from Python's own table, which differs between Python releases. The table gains `.js`, `.css`, `.yaml`, `.toml`, fonts, and more audio and video types.
