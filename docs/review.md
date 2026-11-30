@@ -70,11 +70,4 @@ when a mailing must be right the first time (see [How it compares](comparison.md
 
 ## Open items
 
-- **Legacy files:** `main/`, `setup.py` and `tests/test_merge.py` from v0.1
-  are still in the repository, unused. The build uses `pyproject.toml`
-  (hatchling ignores `setup.py`), and `tests/conftest.py` skips the old test
-  file. Delete all three to finish the migration, along with the
-  `collect_ignore` line in `tests/conftest.py`.
 - **OAuth2** login (needed for some Microsoft 365 tenants) isn't implemented.
-- **GitHub Pages:** in the repository settings, set Pages → Source to "GitHub
-  Actions" so the docs workflow can publish the site.

@@ -3,10 +3,6 @@ from email import message_from_bytes, policy
 
 import pytest
 
-# tests/test_merge.py tests the pre-0.2 API (main/merge.py), which could not be
-# imported. It is kept only until the legacy files are deleted; see docs/review.md.
-collect_ignore = ["test_merge.py"]
-
 
 class FakeSMTP:
     """Stands in for smtplib.SMTP and records what was sent.

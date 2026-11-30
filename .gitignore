@@ -16,4 +16,3 @@ outbox*/
 *.eml
 *.jsonl
 examples/**/assignments.csv
-email_log.txt

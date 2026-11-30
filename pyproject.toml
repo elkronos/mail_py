@@ -51,8 +51,6 @@ addopts = "-ra"
 line-length = 120
 target-version = "py310"
 src = ["src"]
-# v0.1 files kept until they are deleted; see docs/review.md "Open items".
-extend-exclude = ["main", "setup.py", "tests/test_merge.py"]
 
 [tool.ruff.lint]
 select = ["E", "F", "W", "I", "B", "UP", "S"]

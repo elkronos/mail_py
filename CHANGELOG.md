@@ -59,6 +59,9 @@
 - SMTP replies in `detail` read `ann@example.org (550 5.1.1 No such user)` instead of a Python dict of byte strings.
 - The tests send through a local SMTP server (aiosmtpd), including STARTTLS and implicit TLS with a test certificate authority. The `dev` extra installs aiosmtpd, hypothesis and trustme.
 
+### Removed
+- `tests/test_merge.py`, the 0.1 test file that could not be imported, and the settings that skipped it.
+
 ## 0.2.0
 
 A rewrite. Version 0.1 could not be imported and its placeholder substitution
