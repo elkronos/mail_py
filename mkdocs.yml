@@ -4,6 +4,7 @@ site_url: https://elkronos.github.io/mail_py/
 repo_url: https://github.com/elkronos/mail_py
 repo_name: elkronos/mail_py
 edit_uri: edit/main/docs/
+copyright: 'Copyright &copy; 2026 elkronos. MIT License. <a href="https://github.com/elkronos/mail_py/security/policy">Security policy</a>'
 
 theme:
   name: material
@@ -11,6 +12,7 @@ theme:
     - navigation.sections
     - navigation.footer
     - content.code.copy
+    - content.action.edit
     - search.suggest
   palette:
     - media: "(prefers-color-scheme: light)"
@@ -40,6 +42,18 @@ nav:
   - How it compares: comparison.md
   - Code review (v0.1 to v0.2): review.md
   - Changelog: changelog.md
+
+# Warnings fail `mkdocs build --strict`: a page missing from nav, a broken link or anchor.
+validation:
+  nav:
+    omitted_files: warn
+    not_found: warn
+    absolute_links: warn
+  links:
+    not_found: warn
+    anchors: warn
+    absolute_links: warn
+    unrecognized_links: warn
 
 markdown_extensions:
   - admonition

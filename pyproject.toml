@@ -32,7 +32,7 @@ classifiers = [
 
 [project.optional-dependencies]
 dev = ["pytest>=7", "pytest-cov", "ruff==0.17.5", "mypy==2.4.1", "aiosmtpd>=1.4", "hypothesis>=6", "trustme>=1.0"]
-docs = ["mkdocs>=1.6,<2", "mkdocs-material>=9,<10", "mkdocstrings[python]>=0.24"]
+docs = ["mkdocs>=1.6,<2", "mkdocs-material>=9,<10", "mkdocstrings[python]>=0.24,<2"]
 
 [project.scripts]
 email-merge = "email_merge_tool.cli:main"
