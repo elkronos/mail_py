@@ -64,7 +64,7 @@ def test_bcc_that_cannot_be_written_fails_validation_in_a_dry_run(people, tmp_pa
     else:
         mail_merge(tpl, people, sender=SENDER, output_dir=out)
         files = sorted(out.glob("*.eml"))
-        assert len(files) == 4 and all(b"Bcc: " in f.read_bytes() for f in files)
+        assert len(files) == 4 and all(b"\r\nBcc:" in f.read_bytes() for f in files)
 
 
 def test_dry_run_transport_reports_a_message_it_cannot_write(people, tmp_path, monkeypatch):
