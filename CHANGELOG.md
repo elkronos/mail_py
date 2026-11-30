@@ -16,6 +16,7 @@
 - `mail_merge(envelope_from=...)` and `email-merge --envelope-from ADDRESS` (also `--return-path`) set the envelope sender (`MAIL FROM`), where bounces go, apart from `From` and `Sender`. Placeholders allow one bounce address per recipient (VERP), and every filled-in value is validated with the same address rules as recipients. `SMTPTransport.send` takes `envelope_from=`.
 - New base class `EmailMergeError` for every exception the package defines. `DataError` and `TemplateError` are still `ValueError`s.
 - New `TransportError` (a `FatalSendError`): an exception from a transport that is not one of the send errors stops the run with it, keeps the original as `__cause__`, and logs the message being sent as `uncertain`. Such exceptions used to escape unlogged and without the report.
+- Tags `vX.Y.Z` are built, tested and published to PyPI by the Release workflow, with attestations and a GitHub release whose notes come from this file.
 
 ### Fixed
 - A provider's response returned by a transport's `send`, such as `{"id": "prov-123"}`, no longer counts as refused recipients; it used to be logged as "some recipients refused".

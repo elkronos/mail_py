@@ -41,6 +41,7 @@ email-merge = "email_merge_tool.cli:main"
 Documentation = "https://elkronos.github.io/mail_py/"
 Source = "https://github.com/elkronos/mail_py"
 Issues = "https://github.com/elkronos/mail_py/issues"
+Changelog = "https://elkronos.github.io/mail_py/changelog/"
 
 [tool.hatch.version]
 path = "src/email_merge_tool/__init__.py"
@@ -73,7 +74,7 @@ exclude = ["*.md"]  # ruff would rewrite the docs' --8<-- snippet markers
 [tool.mypy]
 python_version = "3.10"
 strict = true
-files = ["src"]
+files = ["src", ".github/scripts"]
 
 [tool.coverage.run]
 branch = true

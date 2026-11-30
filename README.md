@@ -85,7 +85,7 @@ email-merge -t generic.txt -t personalized.txt -d panel.csv --from lab@example.o
 
 ## Examples
 
-[`examples/`](examples) has three runnable, offline projects: a quick start,
+[`examples/`](https://github.com/elkronos/mail_py/tree/main/examples) has three runnable, offline projects: a quick start,
 an HTML newsletter with unsubscribe headers, and a complete survey experiment
 (randomize, remind, analyze).
 
@@ -105,4 +105,4 @@ problems found in v0.1 and how v0.2 fixes them.
 
 ## License
 
-MIT. See [LICENSE](LICENSE).
+MIT. See [LICENSE](https://github.com/elkronos/mail_py/blob/main/LICENSE).
