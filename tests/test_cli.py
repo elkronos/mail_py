@@ -464,3 +464,15 @@ def test_cli_exclude_before_assignment_needs_exclude(files, capsys):
     code = main([*args, "--from", "t@example.org", "--seed", "1", "--exclude-before-assignment"])
     assert code == 2
     assert "exclude_before_assignment (--exclude-before-assignment)" in capsys.readouterr().err
+
+
+def test_cli_cluster_and_id_fields(files, capsys):
+    rows = "".join(f"p{i}@example.org,P{i},T{i // 2},id{i}\n" for i in range(8))
+    (files / "people.csv").write_text("email,first_name,team,pid\n" + rows, encoding="utf-8")
+    (files / "b.txt").write_text("Subject: Hello\n\nHello\n", encoding="utf-8")
+    table = files / "a.csv"
+    args = ["-t", str(files / "invite.txt"), "-t", str(files / "b.txt"), "-d", str(files / "people.csv")]
+    code = main([*args, "--from", "t@example.org", "--seed", "3", "--cluster-field", "team", "--id-field", "pid"])
+    assert code == 0 and "Assignment: b=4, invite=4" in capsys.readouterr().out
+    code = main([*args, "--from", "t@example.org", "--seed", "3", "--id-field", "pid", "--assignments", str(table)])
+    assert code == 0 and table.read_text(encoding="utf-8").startswith("id,variant,seed,block,status")

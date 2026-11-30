@@ -103,6 +103,7 @@ class Result:
         smtp_code: The server's reply code behind a failure or bounce, such as 550.
         enhanced_status: The reply's enhanced status code (RFC 3463), such
             as ``"5.1.1"``, when the server gave one.
+        id: The recipient's participant id, with ``id_field``.
     """
 
     to: str
@@ -112,6 +113,7 @@ class Result:
     detail: str = ""
     smtp_code: int | None = None
     enhanced_status: str | None = None
+    id: str | None = None
 
 
 @dataclass
@@ -222,6 +224,8 @@ def mail_merge(
     variants_from: str | Path | None = None,
     variant_map: Mapping[str, str] | None = None,
     exclude_before_assignment: bool = False,
+    cluster_field: str | None = None,
+    id_field: str | None = None,
     exclude: object = None,
     log_path: str | Path | None = None,
     resume: bool = False,
@@ -299,6 +303,14 @@ def mail_merge(
             address is in ``exclude`` out of the random assignment and the
             table, as for an eligibility screen. By default they are assigned
             and recorded as ``excluded`` when a send skips them.
+        cluster_field: With ``seed``, a column naming each row's cluster (a
+            team, a household, a class): every row of a cluster gets the same
+            arm, and the arms are balanced by clusters. The table gets a
+            ``cluster`` column.
+        id_field: A column with a participant id. With ``seed`` it is the unit
+            instead of the address (rows with one id get one arm), and the
+            table holds ids instead of addresses. In every run the id is in
+            each log record and in :attr:`Result.id`.
         exclude: Addresses to skip (e.g. people who already responded and
             people who opted out): a ``.txt``/``.csv``/``.json`` file, a
             DataFrame, or a list of them, of addresses or of records. Every
@@ -406,6 +418,7 @@ def mail_merge(
         variant_map=variant_map,
         exclude_before_assignment=exclude_before_assignment,
         exclude=exclude,
+        cluster_field=cluster_field,
     )
     records = load_recipients(recipients)
     if resume and log_path is None:
@@ -452,7 +465,9 @@ def mail_merge(
         fields.add(variant_field)
     if attachment_field:
         fields.add(attachment_field)
-    optional -= {variant_field, attachment_field, *([strata] if isinstance(strata, str) else strata or [])}
+    fields |= {c for c in (id_field, cluster_field) if c}
+    optional -= {variant_field, attachment_field, id_field, cluster_field}
+    optional -= {*([strata] if isinstance(strata, str) else strata or [])}
     issues = _column_issues(records, fields, to_field)
     keys = {normalize_address(r.get(to_field) or "") for r in records}
     skip: dict[str, str] = {}  # excluded address -> the label of the first list holding it
@@ -572,6 +587,8 @@ def mail_merge(
         variant_map=variant_map,
         excluded=skip,
         exclude_before_assignment=exclude_before_assignment,
+        id_field=id_field,
+        cluster_field=cluster_field,
     )
     labelled = len(tpls) > 1 or seed is not None or variant_field is not None or variants_from is not None
     if resume and log_path is not None and labelled:  # with one plain template, a renamed file is no new arm
@@ -751,7 +768,7 @@ def mail_merge(
         if log is not None:
             log.close()
         for p in planned:
-            result = Result(p.to, "skipped", _label(p), detail=p.reason or LIMITED)
+            result = Result(p.to, "skipped", _label(p), detail=p.reason or LIMITED, id=arms.ids[p.row - 1])
             report.results.append(result)
             if progress is not None:
                 progress(result)
@@ -782,6 +799,8 @@ def mail_merge(
                 "variants_from": None if variants_from is None else str(variants_from),
                 "variant_map": None if variant_map is None else dict(variant_map),
                 "exclude_before_assignment": exclude_before_assignment,
+                "cluster_field": cluster_field,
+                "id_field": id_field,
                 "limit": limit,
                 "daily_limit": daily_limit,
                 "resume": resume,
@@ -824,8 +843,11 @@ def mail_merge(
                 "bcc": planned_row.bcc,
                 "row_key": planned_row.row_key,
             }
+            pid = arms.ids[planned_row.row - 1]
+            if pid is not None:
+                row_fields["id"] = pid
             if planned_row.reason is not None:  # skipped rows are counted in run_end, not logged one by one
-                result = Result(to, "skipped", variant_label, detail=planned_row.reason)
+                result = Result(to, "skipped", variant_label, detail=planned_row.reason, id=pid)
             else:
                 if attempted and min_interval and not dry_run:
                     time.sleep(min_interval)
@@ -853,6 +875,7 @@ def mail_merge(
                         result = Result(to, status, variant_label, message_id, str(exc), code, _enhanced_status(text))
                         call.accepted = _accepted_by(active) if status == "failed" else None
                         stop = exc
+                    result.id = pid
                     call.result = result
                     if dry_run:
                         report.messages.append(message)
@@ -879,7 +902,8 @@ def mail_merge(
                             ) from exc
                 except BaseException:
                     if log is not None and not call.log_failed:  # e.g. Ctrl-C: record what may have happened
-                        _log_interrupted(log, active, call, Result(to, "", variant_label, message_id), seed, row_fields)
+                        interrupted = Result(to, "", variant_label, message_id, id=pid)
+                        _log_interrupted(log, active, call, interrupted, seed, row_fields)
                     raise
                 if progress is not None:
                     progress(result)

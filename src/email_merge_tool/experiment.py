@@ -747,6 +747,7 @@ def _check_options(
     variant_map: Mapping[str, str] | None = None,
     exclude_before_assignment: bool = False,
     exclude: object = None,
+    cluster_field: str | None = None,
 ) -> None:
     """Refuse experiment options that contradict each other or that the chosen design would ignore.
 
@@ -778,6 +779,7 @@ def _check_options(
             ("strata (--strata)", bool(strata)),
             ("weights (--weights)", weights is not None),
             ("assignments_path (--assignments)", assignments_path is not None),
+            ("cluster_field (--cluster-field)", cluster_field is not None),
             ("exclude_before_assignment (--exclude-before-assignment)", exclude_before_assignment),
         )
         if given
@@ -838,6 +840,8 @@ def _plan_arms(
     variant_map: Mapping[str, str] | None = None,
     excluded: Collection[str] = frozenset(),
     exclude_before_assignment: bool = False,
+    id_field: str | None = None,
+    cluster_field: str | None = None,
 ) -> _ArmPlan:
     """Decide each record's arm for ``mail_merge``: random (``seed``), from a column, from a table, or the one template.
 
@@ -850,6 +854,8 @@ def _plan_arms(
     """
     count = len(records)
     plan = _ArmPlan([None] * count, [None] * count, [None] * count, [None] * count)
+    if id_field is not None:
+        plan.ids = [_cell(record, id_field).strip() or None for record in records]
     if seed is not None:
         _random_arms(
             plan,
@@ -861,9 +867,19 @@ def _plan_arms(
             weights=weights,
             assignments_path=assignments_path,
             excluded=excluded if exclude_before_assignment else None,
+            id_field=id_field,
+            cluster_field=cluster_field,
         )
     elif variants_from is not None:
-        _table_arms(plan, records, tpls, to_field=to_field, path=Path(variants_from), variant_map=variant_map)
+        _table_arms(
+            plan,
+            records,
+            tpls,
+            to_field=to_field,
+            path=Path(variants_from),
+            variant_map=variant_map,
+            id_field=id_field,
+        )
     elif variant_field is not None:
         for row, record in enumerate(records, start=1):
             arm = record[variant_field]
@@ -871,7 +887,8 @@ def _plan_arms(
                 plan.issues.append(Issue(row, "error", f"{variant_field}={arm!r} is not one of {sorted(tpls)}"))
                 continue
             plan.arms[row - 1] = plan.labels[row - 1] = arm
-            plan.assignments.append(Assignment(normalize_address(_cell(record, to_field)), arm, ()))
+            address = normalize_address(_cell(record, to_field))
+            plan.assignments.append(Assignment(address, arm, (), plan.ids[row - 1]))
     else:
         only = next(iter(tpls))
         plan.arms = [only] * count
@@ -988,17 +1005,20 @@ def _random_arms(
     weights: Sequence[Weight] | None,
     assignments_path: str | Path | None,
     excluded: Collection[str] | None,
+    id_field: str | None,
+    cluster_field: str | None,
 ) -> None:
     seed_text = _seed_text(seed)
     arms = list(tpls)
     fractions = _weights(weights, len(arms), "template")
     strata_cols = _columns(strata)
     _check_strata_names(strata_cols)
-    units = _units(records, to_field=to_field, strata=strata_cols)
+    units = _units(records, to_field=to_field, strata=strata_cols, id_field=id_field, cluster_field=cluster_field)
     if units.problems:
         plan.issues += [Issue(row, "error", text, where="assignment") for row, text in units.problems]
         return
     design = _design(tpls, seed_text=seed_text, arms=arms, weights=fractions, strata=strata_cols, to_field=to_field)
+    design.update(unit="id" if id_field else "address", id_field=id_field, cluster_field=cluster_field)
     design["exclude_before_assignment"] = excluded is not None
     path = Path(assignments_path) if assignments_path is not None else None
     existing: _Table | None = None
@@ -1021,14 +1041,28 @@ def _random_arms(
             if errors:
                 return
     frozen = existing.rows if existing is not None else {}
+    clusters = {row.cluster: row for row in frozen.values() if row.cluster is not None}
     kept: dict[int, _Row] = {}
+    joined: list[int] = []  # new rows of a cluster the table already has: they take its arm
     fresh: list[int] = []
     for index, key in enumerate(units.key):
         row = frozen.get(key)
+        if row is None and cluster_field is not None:
+            row = clusters.get(units.unit[index])
+            if row is not None:
+                joined.append(index)
+                if row.stratum != units.stratum[index]:
+                    text = (
+                        f"cluster {units.unit[index]!r} is in stratum {row.stratum} in {path}, and this row puts "
+                        f"it in {units.stratum[index]}"
+                    )
+                    plan.issues.append(Issue(index + 1, "error", text, where="assignment"))
         if row is not None:
             kept[index] = row
         else:
             fresh.append(index)
+    if any(i.severity == "error" for i in plan.issues):
+        return
     if excluded is not None:  # leave out new units whose every address is excluded: no arm, no table row
         addresses: dict[str, set[str]] = {}
         for index in fresh:
@@ -1045,6 +1079,8 @@ def _random_arms(
             to_field=to_field,
             strata=strata_cols,
             weights=fractions,
+            id_field=id_field,
+            cluster_field=cluster_field,
             block=block,
         )
         drawn = dict(zip(fresh, chosen, strict=True))
@@ -1060,14 +1096,17 @@ def _random_arms(
                     where="assignments",
                 )
             )
+    made: dict[int, Assignment] = {}
     for index in range(len(records)):
         row = kept.get(index)
         if row is not None:
-            assignment = Assignment(units.address[index], row.variant, row.stratum, None, row.cluster, row.block)
+            cluster = row.cluster if cluster_field is not None else None
+            assignment = Assignment(units.address[index], row.variant, row.stratum, units.id[index], cluster, row.block)
         elif index in drawn:
             assignment = drawn[index]
         else:  # pragma: no cover - every record is kept or drawn
             continue
+        made[index] = assignment
         plan.assignments.append(assignment)
         plan.arms[index] = plan.labels[index] = assignment.variant
     if path is None:
@@ -1075,7 +1114,7 @@ def _random_arms(
     earlier: object = []
     legacy: set[int] = set()  # blocks of a table without a design record
     if existing is None:
-        table = _Table(path, "address", False, strata_cols, {}, design)
+        table = _Table(path, "id" if id_field else "address", cluster_field is not None, strata_cols, {}, design)
     else:
         table = existing
         if table.design:
@@ -1084,7 +1123,8 @@ def _random_arms(
             legacy = {row.block for row in table.rows.values()}
             table.design = design
             table.excel_safe = True
-    for index, assignment in drawn.items():
+    for index in sorted([*drawn, *joined]):
+        assignment = made[index]
         key = units.key[index]
         if key not in table.rows:
             table.rows[key] = _Row(
@@ -1110,6 +1150,7 @@ def _table_arms(
     to_field: str,
     path: Path,
     variant_map: Mapping[str, str] | None,
+    id_field: str | None,
 ) -> None:
     """Each record's arm from the assignment table at ``path``, renamed by ``variant_map``; the table is not written.
 
@@ -1126,7 +1167,7 @@ def _table_arms(
     except OSError as exc:
         plan.issues.append(Issue(None, "error", f"cannot read {path}: {exc}", where="variants_from"))
         return
-    if table.key == "id":
+    if table.key == "id" and id_field is None:
         text = f"{path} is keyed by id: pass id_field (--id-field) with the column it was made with"
         plan.issues.append(Issue(None, "error", text, where="variants_from"))
         return
@@ -1155,16 +1196,18 @@ def _table_arms(
                 )
     for index, record in enumerate(records):
         address = normalize_address(_cell(record, to_field))
-        row = table.rows.get(address)
+        key = plan.ids[index] if table.key == "id" else address
+        row = table.rows.get(key) if key is not None else None
         if row is None:
-            plan.issues.append(Issue(index + 1, "error", f"{address} is not in the assignment table {path}"))
+            who = f"id {key!r}" if table.key == "id" else address
+            plan.issues.append(Issue(index + 1, "error", f"{who} is not in the assignment table {path}"))
             continue
         target = mapping[row.variant]
         if target:
             plan.arms[index] = plan.labels[index] = target
         else:
             plan.reasons[index] = f"arm {row.variant!r} is not sent in this run (variant_map)"
-        plan.assignments.append(Assignment(address, row.variant, row.stratum, None, row.cluster, row.block))
+        plan.assignments.append(Assignment(address, row.variant, row.stratum, plan.ids[index], row.cluster, row.block))
 
 
 def _integer_ratio(weights: Sequence[Fraction]) -> list[int]:

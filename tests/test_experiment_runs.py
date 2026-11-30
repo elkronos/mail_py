@@ -231,6 +231,7 @@ def test_strata_spelling_warning():
         ((CONTROL,), {"variants_from": "t.csv", "seed": 1}, r"variants_from .* leave out seed \(--seed\)"),
         ((CONTROL,), {"variants_from": "t.csv", "variant_field": "x"}, r"leave out variant_field"),
         ((CONTROL,), {"variants_from": "t.csv", "strata": "dept"}, r"the arms come from that table"),
+        ((CONTROL,), {"cluster_field": "team"}, r"cluster_field \(--cluster-field\) only apply"),
     ],
 )
 def test_options_without_effect_raise(templates, options, error):
@@ -368,3 +369,95 @@ def test_unchanged_table_is_not_rewritten(tmp_path, monkeypatch):
     run(panel(6), path)
     monkeypatch.setattr(experiment, "_replace_file", lambda *args: pytest.fail("rewrote an unchanged file"))
     run(panel(6), path)
+
+
+def with_ids(rows):
+    return [dict(r, pid=f"id{i}") for i, r in enumerate(rows)]
+
+
+def test_id_field_is_the_unit():
+    rows = with_ids(panel(10))
+    first = {r.id: r.variant for r in run(rows, None, id_field="pid").results}
+    moved = [dict(r, email=f"new{i}@example.org") for i, r in enumerate(rows)]
+    assert {r.id: r.variant for r in run(moved, None, id_field="pid").results} == first
+    twin = [*rows, dict(rows[0], email="p0.home@example.org")]
+    results = run(twin, None, id_field="pid").results
+    assert results[-1].id == "id0" and results[-1].variant == results[0].variant
+    rows[3]["pid"] = " "
+    with pytest.raises(DataError, match="row 4: the id column 'pid'"):
+        run(rows, None, id_field="pid")
+
+
+def log_records(log):
+    return [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
+
+
+def test_id_in_log_and_table(tmp_path, fake_smtp):
+    path, log = tmp_path / "assignments.csv", tmp_path / "log.jsonl"
+    rows = with_ids(panel(4))
+    report = run(rows, path, id_field="pid", log_path=log, dry_run=False, transport=gmail())
+    assert [r.id for r in report.results] == ["id0", "id1", "id2", "id3"]
+    messages = [r for r in log_records(log) if r.get("type") in (None, "message", "sending")]
+    assert len(messages) == 8 and all(r["id"] == f"id{r['to'][1]}" for r in messages)
+    header = next(csv.reader(path.open(encoding="utf-8", newline="")))
+    assert header == ["id", "variant", "dept", "seed", "block", "status"]
+    assert "@" not in path.read_text(encoding="utf-8")
+    assert {r["id"]: r["status"] for r in read_assignments(path)} == {f"id{i}": "sent" for i in range(4)}
+    assert json.loads(design_path(path).read_text(encoding="utf-8"))["unit"] == "id"
+    with pytest.raises(DataError, match="is keyed by id: pass id_field"):
+        run(rows, path)
+    # Without an experiment the id is logged too; without id_field no record has one.
+    other = tmp_path / "other.jsonl"
+    mail_merge(CONTROL, rows, sender=SENDER, id_field="pid", log_path=other, dry_run=False, transport=gmail())
+    assert {r.get("id") for r in log_records(other) if r.get("to")} == {"id0", "id1", "id2", "id3"}
+    plain = tmp_path / "plain.jsonl"
+    mail_merge(CONTROL, rows, sender=SENDER, log_path=plain, dry_run=False, transport=gmail())
+    assert not any("id" in r for r in log_records(plain))
+
+
+def test_variants_from_an_id_table(tmp_path):
+    path = tmp_path / "assignments.csv"
+    rows = with_ids(panel(6))
+    first = {r.id: r.variant for r in run(rows, path, id_field="pid").results}
+    moved = [dict(r, email=f"new{i}@example.org") for i, r in enumerate(rows)]
+    report = mail_merge([CONTROL, PERSONAL], moved, sender=SENDER, variants_from=path, id_field="pid")
+    assert {r.id: r.variant for r in report.results} == first
+    with pytest.raises(DataError, match="is keyed by id: pass id_field"):
+        mail_merge([CONTROL, PERSONAL], moved, sender=SENDER, variants_from=path)
+
+
+def team_rows(teams, size=3, depts=("bio",)):
+    return [
+        {"email": f"t{t}m{m}@example.org", "first_name": "X", "dept": depts[t % len(depts)], "team": f"T{t}"}
+        for t in range(teams)
+        for m in range(size)
+    ]
+
+
+def test_cluster_members_share_an_arm_and_new_members_join_it(tmp_path):
+    path = tmp_path / "assignments.csv"
+    report = run(team_rows(6), path, cluster_field="team")
+    arm_of = {}
+    for a in report.assignments:
+        assert arm_of.setdefault(a.cluster, a.variant) == a.variant
+    assert sorted(arm_of.values()) == ["control"] * 3 + ["personal"] * 3
+    header = next(csv.reader(path.open(encoding="utf-8", newline="")))
+    assert header == ["address", "cluster", "variant", "dept", "seed", "block", "status"]
+    joining = {"email": "t0new@example.org", "first_name": "X", "dept": "bio", "team": "T0"}
+    report = run([*team_rows(6), joining], path, cluster_field="team")
+    assert report.results[-1].variant == arm_of["T0"]
+    assert read_assignments(path)[-1] == {
+        "address": "t0new@example.org",
+        "cluster": "T0",
+        "variant": arm_of["T0"],
+        "dept": "bio",
+        "seed": "7",
+        "block": "1",
+        "status": "not_sent",
+    }
+    assert not any("new unit" in i.message for i in report.issues)
+    with pytest.raises(DataError, match="cluster 'T0' is in stratum \\('bio',\\) in .* and this row puts it in"):
+        others = [r for r in team_rows(6) if r["team"] != "T0"]
+        run([*others, dict(joining, email="t0x@example.org", dept="chem")], path, cluster_field="team")
+    with pytest.raises(DataError, match="was made with cluster_field 'team' and this run has None"):
+        run(team_rows(6), path)

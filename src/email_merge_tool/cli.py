@@ -131,6 +131,16 @@ def build_parser() -> argparse.ArgumentParser:
         help="assignment table (CSV); if FILE exists its arms are kept and new people are added as a new block",
     )
     g.add_argument(
+        "--cluster-field",
+        metavar="COLUMN",
+        help="with --seed, randomize whole clusters named in COLUMN (teams, households): all their rows get one arm",
+    )
+    g.add_argument(
+        "--id-field",
+        metavar="COLUMN",
+        help="participant id column: the unit of the assignment instead of the address, and logged with each message",
+    )
+    g.add_argument(
         "--exclude-before-assignment",
         action="store_true",
         help="with --seed, leave people --exclude lists out of the assignment and the table (eligibility screens)",
@@ -300,6 +310,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             variants_from=args.variants_from,
             variant_map=variant_map,
             exclude_before_assignment=args.exclude_before_assignment,
+            cluster_field=args.cluster_field,
+            id_field=args.id_field,
             exclude=[Path(p) for p in args.exclude] if args.exclude else None,
             log_path=args.log,
             resume=args.resume,

@@ -13,7 +13,8 @@ server took (it is left out when that is unknown, as for `uncertain`): after
 a refused `To`, it shows which `Cc` or `Bcc` got the message anyway.
 `variant` is the name of the template the message was made from, with one
 template or several (`-t NAME=FILE` and `load_template(..., name=...)` set
-it; by default it is the file name without its extension).
+it; by default it is the file name without its extension). With
+`id_field=` (`--id-field`), each line also has the row's participant `id`.
 
 Each run that sends starts with a `run` line and ends with a `run_end` line,
 both with the run's `run_id`. The `run` line records what decides who gets
@@ -91,7 +92,9 @@ after the recipients' server was fixed.
 Matching is by (normalized) **address**, not by row number, so resume stays
 correct even if you've sorted, filtered or appended to the CSV in the
 meantime. Tools that resume "from row N" can silently skip or repeat people
-when the file changes.
+when the file changes. An experiment keeps everyone's arm across such changes
+only with its assignments table (`--assignments`), which a resumed run reuses;
+see [Experiments](experiments.md).
 
 Rows a run skips, because the log records them or an exclusion list names
 them, are not validated or rendered: a certificate deleted after its message
