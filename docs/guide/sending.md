@@ -79,7 +79,8 @@ unencrypted.
   server's reply to the message content (RFC 5321).
 - **Permanent** failures for one recipient (5xx) are recorded as `failed`, and
   the run continues. A refusal that says the mailbox doesn't exist or is
-  disabled (`5.1.x`, `5.2.1`, or `550 User unknown`) is recorded as `bounced`,
+  disabled (`5.1.1`, `5.1.2`, `5.1.3`, `5.1.6`, `5.1.10`, `5.2.1`, or a
+  plain `550 User unknown`) is recorded as `bounced`,
   and `--resume` doesn't mail that address again; see
   [Resume](resume.md#resume). Each result and log line carries the reply as
   `smtp_code` and `enhanced_status`.
@@ -95,16 +96,21 @@ unencrypted.
   error), the run stops and the message being sent is logged as `failed`.
 - **Account-level** refusals stop the run at once, because every remaining
   message would meet them too: a daily quota (Gmail's `550 5.4.5`,
-  Microsoft's `SubmissionQuotaExceeded`), a `4.7.x` or `5.7.x` reply about a
-  rate or limit, a login the server asks for while sending (530, 535), or a
-  sender address it refuses. In Python this raises `AccountRefusedError`.
+  Microsoft's `SubmissionQuotaExceeded` and its `550 5.1.90` daily recipient
+  limit), any other reply about a rate or limit that doesn't name the
+  recipient's mailbox, Microsoft's `STOREDRV.Submission` refusals (sending as
+  an address the account may not use, an account blocked for suspected spam),
+  a login the server asks for while sending (530, 535), or a sender address
+  it refuses. In Python this raises `AccountRefusedError`.
   The message that met the refusal is logged as `failed`, so `--resume`
   sends it once the cause is fixed.
 - After **5 failed messages in a row** the run stops as well, since that
   usually means a problem with the account or server rather than five bad
   addresses. Refusals that name an unknown address or a full or disabled
-  mailbox (enhanced status codes `5.1.x` and `5.2.x`) don't count, and a sent
-  message starts the count again. Change the number with `--max-failures N`
+  mailbox (enhanced status codes `5.1.1`, `5.1.2`, `5.1.3`, `5.1.6`,
+  `5.1.10`, `5.2.1` and `5.2.2`, or a plain `550 User unknown` from a server
+  that sends no enhanced codes) don't count, and a sent message starts the
+  count again. Change the number with `--max-failures N`
   (`max_consecutive_failures=` in Python); `0` turns the check off.
 - `--rate` spaces failed attempts too, so a run that fails from the first
   message doesn't send a burst.
@@ -146,9 +152,11 @@ of the message don't change.
 
 Submission servers such as Gmail's and Microsoft 365's may replace the
 envelope sender with the account's own address, or refuse one the account
-may not send as. A refusal stops the run before anything is sent, naming the
-envelope sender. A separate bounce address is mostly useful with a relay or a
-sending service that lets you choose it.
+may not send as. A refused envelope sender stops the run and names it. With
+placeholders each message has its own envelope sender, so messages before the
+refused one may have been sent; the report and the send log say which, and
+`--resume` continues once it is fixed. A separate bounce address is mostly
+useful with a relay or a sending service that lets you choose it.
 
 ## Message size
 

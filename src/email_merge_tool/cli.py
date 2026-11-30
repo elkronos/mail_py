@@ -133,7 +133,7 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         default=5,
         metavar="N",
-        help="stop after N failed messages in a row, not counting unknown addresses (default 5; 0 never stops)",
+        help="stop after N failed messages in a row, not counting unknown or full mailboxes (default 5; 0 never stops)",
     )
     g.add_argument(
         "--rate",

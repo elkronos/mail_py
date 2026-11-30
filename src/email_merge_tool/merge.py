@@ -25,7 +25,7 @@ from .data import (
 )
 from .experiment import Assignment, assign_variants, write_assignments
 from .message import attachment_name, build_message, stamp_date, wire_bytes
-from .sendlog import SendLog, bounced_addresses, sent_addresses
+from .sendlog import SendLog, _bounces, bounced_addresses, sent_addresses
 from .templates import (
     ADDRESS_HEADERS,
     Template,
@@ -47,7 +47,7 @@ from .transport import (
     _bounced,
     _describe_refused,
     _enhanced_status,
-    _mailbox_problem,
+    _recipient_problem,
     _text,
 )
 
@@ -263,8 +263,10 @@ def mail_merge(
         max_consecutive_failures: Stop the run with :class:`FatalSendError`
             after this many failed messages in a row (default 5; ``0`` never
             stops). Failures that name a bad address or mailbox (enhanced
-            status codes X.1.x and X.2.x, such as 5.1.1 for an unknown user)
-            do not count, and a sent message starts the count again. Many
+            status codes X.1.1, X.1.2, X.1.3, X.1.6, X.1.10, X.2.1 and X.2.2,
+            such as 5.1.1 for an unknown user, or a plain ``550 User
+            unknown``) do not count, and a sent message starts the count
+            again. Many
             failures in a row usually mean a problem with the account or
             the server, which every remaining message would meet too.
 
@@ -359,7 +361,13 @@ def mail_merge(
         if log_issue is not None:
             issues.insert(0, log_issue)
         if resume and not retry_bounced:
-            bounced = bounced_addresses(log_path)
+            bounced, stale = _bounces(log_path)
+            if stale:
+                note = (
+                    f"{stale} bounced record(s) in {log_path} are no longer counted as bounces (for example "
+                    "5.1.90, a daily limit) and will be tried again"
+                )
+                issues.append(Issue(None, "warning", note, where="send log"))
     if sender and not is_valid_address(sender):
         issues.insert(0, Issue(None, "error", f"invalid sender address {sender!r}"))
     if dry_run and transport is not None and not previewer:
@@ -800,7 +808,7 @@ def _deliver(
         status = "bounced" if _bounced(code, text) else "failed"
         logger.warning("%s: %s: %s", status, to, exc)
         result = Result(to, status, variant, message_id, str(exc), code, _enhanced_status(text))
-        return result, not _mailbox_problem(text)
+        return result, _counts(code, text)
     except FatalSendError:
         raise
     except Exception as exc:  # outside the transport contract: stop, and keep the report
@@ -815,9 +823,14 @@ def _deliver(
         code, text = next(iter(mine.values()))
         status = "bounced" if _bounced(code, text) else "failed"
         logger.warning("%s: %s: %s", status, to, detail)
-        return Result(to, status, variant, message_id, detail, code, _enhanced_status(text)), not _mailbox_problem(text)
+        return Result(to, status, variant, message_id, detail, code, _enhanced_status(text)), _counts(code, text)
     detail = f"some recipients refused: {_describe_refused(refused)}" if refused else ""
     return Result(to, "dry_run" if dry_run else "sent", variant, message_id, detail), False
+
+
+def _counts(code: int | None, text: str) -> bool:
+    """Whether a failure counts toward ``max_consecutive_failures``: not when it names the recipient's mailbox."""
+    return not (_recipient_problem(code, text) or _bounced(code, text))
 
 
 def _refusals(returned: object) -> dict[str, tuple[int, str]]:

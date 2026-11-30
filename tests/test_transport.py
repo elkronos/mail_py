@@ -1,6 +1,6 @@
 import pytest
 
-from email_merge_tool.transport import _account_refusal, _bounced, _enhanced_status, _mailbox_problem, _size_limit
+from email_merge_tool.transport import _account_refusal, _bounced, _enhanced_status, _recipient_problem, _size_limit
 
 
 @pytest.mark.parametrize(
@@ -27,19 +27,53 @@ def test_account_level_replies(code, text, account):
 
 
 @pytest.mark.parametrize(
-    ("text", "mailbox"),
+    ("code", "text", "account", "bounce", "recipient"),
     [
-        ("5.1.1 No such user", True),
-        ("4.2.1 Mailbox busy", True),
-        ("5.2.2 Mailbox full", True),
-        ("5.1.7 Bad sender address", False),
-        ("5.7.1 Message rejected", False),
-        ("No such user here", False),
-        ("", False),
+        (550, "5.1.1 No such user", False, True, True),
+        (550, "User unknown", False, True, True),
+        (550, "Unknown user", False, True, True),
+        (552, "5.2.2 Mailbox full", False, False, True),
+        (452, "4.2.2 The email account that you tried to reach is over quota", False, False, True),
+        (550, "5.2.1 Mailbox disabled", False, True, True),
+        (
+            554,
+            "5.2.0 STOREDRV.Submission.Exception:SendAsDeniedException.MapiExceptionSendAsDenied; "
+            "Cannot submit message.",
+            True,
+            False,
+            False,
+        ),
+        (
+            554,
+            "5.2.0 STOREDRV.Submission.Exception:OutboundSpamException; WASCL UserAction verdict is not None. "
+            "Actual verdict is Suspend",
+            True,
+            False,
+            False,
+        ),
+        (
+            550,
+            "5.1.90 Your message can't be sent because you've reached your daily limit for message recipients",
+            True,
+            False,
+            False,
+        ),
+        (550, "5.4.5 Daily user sending limit exceeded.", True, False, False),
+        (552, "5.3.4 Message size exceeds fixed limit", False, False, False),
+        (552, "5.2.3 Message length exceeds administrative limit", False, False, False),
+        (450, "4.2.1 The user you are trying to contact is receiving mail too quickly", False, False, True),
+        (421, "4.7.28 unusual rate of unsolicited mail", True, False, False),
+        (550, "5.7.1 Message rejected as spam", False, False, False),
+        (550, "5.1.0 <x@y>: Recipient address rejected: User unknown in local recipient table", False, True, True),
+        (550, "5.1.0 Sender rejected", False, False, False),
+        (554, "5.6.0 Message content rejected", False, False, False),
     ],
 )
-def test_mailbox_problems(text, mailbox):
-    assert _mailbox_problem(text) is mailbox
+def test_reply_classification(code, text, account, bounce, recipient):
+    assert (_account_refusal(code, text) is not None) is account
+    assert _bounced(code, text) is bounce
+    assert _recipient_problem(code, text) is recipient
+    assert not bounce or recipient  # every bounce is a recipient problem, so it never counts toward the stop
 
 
 @pytest.mark.parametrize(

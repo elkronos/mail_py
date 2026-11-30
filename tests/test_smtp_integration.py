@@ -642,3 +642,43 @@ def test_a_refused_envelope_sender_stops_the_run(server, people, sleeps):
     with pytest.raises(AccountRefusedError, match=r"bounces@example.org; check the envelope sender \(envelope_from"):
         send(server, people, envelope_from="bounces@example.org")
     assert server.delivered == []
+
+
+@pytest.mark.parametrize(
+    ("stage", "reply"),
+    [
+        ("data", "554 5.2.0 STOREDRV.Submission.Exception:SendAsDeniedException.MapiExceptionSendAsDenied"),
+        ("data", "554 5.2.0 STOREDRV.Submission.Exception:OutboundSpamException; Actual verdict is Suspend"),
+        (
+            "rcpt",
+            "550 5.1.90 Your message can't be sent because you've reached your daily limit for message recipients",
+        ),
+    ],
+)
+def test_microsoft_account_refusals_stop_at_once(server, people, sleeps, tmp_path, stage, reply):
+    if stage == "rcpt":
+        server.rcpt["ann@example.org"] = [reply]
+    else:
+        server.data = [reply]
+    with pytest.raises(AccountRefusedError, match=reply[:10]):
+        send(server, people, tmp_path=tmp_path)
+    assert server.count("MAIL") == 1  # nobody after ann was tried
+    assert logged(tmp_path) == [("ann@example.org", "failed")]  # not bounced: resume sends it
+
+
+def test_unknown_users_without_codes_do_not_stop_the_run(server, sleeps, tmp_path):
+    for i in range(1, 7):
+        server.rcpt[f"r{i}@example.org"] = ["550 User unknown"]  # Exim's default: no enhanced status
+    report = send(server, rows(11), tmp_path=tmp_path, max_consecutive_failures=5)
+    assert report.summary() == "sent: 5, bounced: 6"
+    assert server.count("DATA") == 5
+
+
+def test_a_refused_envelope_sender_after_the_first_message(server, people, sleeps, tmp_path):
+    server.mail = [None, "553 5.7.1 Sender address rejected: not owned by user"]
+    with pytest.raises(AccountRefusedError, match="bounces\\+2@example.org") as info:
+        send(server, people, tmp_path=tmp_path, envelope_from="bounces+{id}@example.org")
+    assert info.value.report.summary() == "sent: 1, failed: 1"  # each message had its own envelope sender
+    assert [d.rcpt_tos for d in server.delivered] == [["ann@example.org"]]
+    again = send(server, people, tmp_path=tmp_path, resume=True, envelope_from="bounces+{id}@example.org")
+    assert [r.status for r in again.results] == ["skipped", "sent", "sent", "sent"]

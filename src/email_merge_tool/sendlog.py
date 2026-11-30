@@ -29,6 +29,7 @@ from pathlib import Path
 from typing import Any
 
 from .data import DataError, is_valid_address, normalize_address
+from .transport import _bounced
 
 __all__ = ["SendLog", "read_log", "sent_addresses", "bounced_addresses"]
 
@@ -135,8 +136,33 @@ def sent_addresses(path: str | Path) -> set[str]:
 
 
 def bounced_addresses(path: str | Path) -> set[str]:
-    """Normalized addresses with a ``"bounced"`` record in the log: mailboxes the server refused for good."""
-    return _addresses(path, BOUNCED_STATUSES)
+    """Normalized addresses with a ``"bounced"`` record in the log: mailboxes the server refused for good.
+
+    Each record is checked again with the current rule, so a refusal an
+    earlier version logged as ``"bounced"`` and that is no longer a bounce
+    (such as Microsoft's ``5.1.90`` daily limit) counts as ``"failed"``.
+    """
+    return _bounces(path)[0]
+
+
+def _bounces(path: str | Path) -> tuple[set[str], int]:
+    """The addresses :func:`bounced_addresses` returns, and how many ``bounced`` records no longer count."""
+    found: set[str] = set()
+    stale = 0
+    for record in read_log(path):
+        if record.get("status") in BOUNCED_STATUSES and record.get("to"):
+            if _still_bounced(record):
+                found |= _logged_keys(str(record["to"]))
+            else:
+                stale += 1
+    return found, stale
+
+
+def _still_bounced(record: dict[str, Any]) -> bool:
+    """Whether a ``bounced`` record is a bounce by the current rule (:func:`transport._bounced`)."""
+    code = record.get("smtp_code")
+    text = f"{record.get('enhanced_status') or ''} {record.get('detail') or ''}".strip()
+    return _bounced(code if isinstance(code, int) else None, text)
 
 
 def _addresses(path: str | Path, statuses: frozenset[str]) -> set[str]:

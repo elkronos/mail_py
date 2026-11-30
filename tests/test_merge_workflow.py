@@ -13,6 +13,7 @@ from email_merge_tool import (
     SMTPTransport,
     Template,
     TransportError,
+    bounced_addresses,
     mail_merge,
     read_log,
     sent_addresses,
@@ -851,3 +852,31 @@ def test_fallbacks_fill_empty_values_without_a_warning(people):
     assert [str(i) for i in mail_merge(mixed, rows, sender=SENDER).issues] == [
         "warning: row 2: empty value for {first_name}"
     ]
+
+
+def test_old_bounced_records_are_checked_again(people, fake_smtp, tmp_path):
+    log = tmp_path / "log.jsonl"
+    records = [
+        {
+            "to": "ann@example.org",
+            "status": "bounced",
+            "smtp_code": 550,
+            "enhanced_status": "5.1.90",
+            "detail": "550 5.1.90 Your daily limit for message recipients was reached",
+        },
+        {
+            "to": "bo@example.org",
+            "status": "bounced",
+            "smtp_code": 550,
+            "enhanced_status": "5.1.1",
+            "detail": "recipient refused: bo@example.org (550 5.1.1 No such user)",
+        },
+    ]
+    log.write_text("".join(json.dumps(r) + "\n" for r in records), encoding="utf-8")
+    assert bounced_addresses(log) == {"bo@example.org"}
+    report = mail_merge(TPL, people, sender=SENDER, dry_run=False, transport=gmail(), log_path=log, resume=True)
+    assert [r.status for r in report.results] == ["sent", "skipped", "sent", "sent"]
+    assert (
+        f"1 bounced record(s) in {log} are no longer counted as bounces (for example 5.1.90, a daily limit) "
+        "and will be tried again"
+    ) in [i.message for i in report.issues if i.where == "send log"]

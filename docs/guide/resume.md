@@ -49,11 +49,15 @@ so it is not retried and `--resume` skips it. Check those recipients yourself,
 for example in your provider's Sent folder.
 
 A message is logged `bounced` when the server refuses the recipient's
-mailbox for good: enhanced status `5.1.x` (an unknown or invalid address,
-except `5.1.7` and `5.1.8`, which are about the sender), `5.2.1` (a disabled
-mailbox), or a plain `550` reply that says the user is unknown. Other
-permanent refusals, such as a full mailbox (`5.2.2`) or a policy or spam
-refusal (`5.7.x`), are `failed`, and resume tries them again. Bounces reported
+mailbox for good: enhanced status `5.1.1`, `5.1.2`, `5.1.3`, `5.1.6` or
+`5.1.10` (an unknown, invalid or moved address), `5.2.1` (a disabled
+mailbox), or a `550` reply without an enhanced status, or with `5.1.0`, that
+says the user is unknown. Other permanent refusals, such as a full mailbox
+(`5.2.2`), a policy or spam refusal (`5.7.x`) or an account limit that
+borrows a `5.1.x` code (Microsoft's `5.1.90`), are `failed`, and resume tries
+them again. Resume checks `bounced` lines written by earlier versions with
+the same rule, and those that no longer qualify, such as `5.1.90`, are tried
+again, with a warning in the preview. Bounces reported
 later by email (after the server accepted the message) never reach the log.
 
 The only remaining duplicate risk is a crash in the instant after the server

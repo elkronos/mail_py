@@ -96,12 +96,15 @@ class TransportError(FatalSendError):
 class AccountRefusedError(FatalSendError):
     """The server refuses mail from this account, not just this one message.
 
-    Raised for a sending quota or rate limit (enhanced status 5.4.5, a 4.7.x
-    or 5.7.x reply that mentions a quota, rate or limit, Microsoft's
-    SubmissionQuotaExceeded), a login the server asks for while sending (530,
-    535), or a sender address it refuses (5xx to MAIL FROM, except 552 for
-    size). Sending more would fail the same way. The message that met the
-    reply was not sent.
+    Raised for a sending quota or rate limit (enhanced status 5.4.5, a reply
+    that mentions a quota, rate or limit with an X.1.x, X.2.x, X.4.x or X.7.x
+    status that does not name the recipient's mailbox, such as Microsoft's
+    5.1.90 daily recipient limit, Microsoft's SubmissionQuotaExceeded), a
+    Microsoft STOREDRV.Submission refusal (sending as another address, an
+    account blocked for spam), a login the server asks for while sending
+    (530, 535), or a sender address it refuses (5xx to MAIL FROM, except 552
+    for size). Sending more would fail the same way. The message that met
+    the reply was not sent.
 
     Attributes:
         smtp_code: The server's reply code.
@@ -357,6 +360,12 @@ def _temporary_open_failure(error: BaseException | None) -> bool:
 _ENHANCED_STATUS = re.compile(r"\s*([245])\.(\d{1,3})\.(\d{1,3})(?!\d)")
 _LIMIT_WORDS = re.compile(r"quota|\brate\b|ratelimit|\blimit|exceed|too many", re.IGNORECASE)
 
+# Enhanced status (subject, detail) pairs that name the recipient's address or
+# mailbox (RFC 3463): bad, unknown or ambiguous address, moved, disabled, full.
+_RECIPIENT_STATUSES = frozenset({("1", "1"), ("1", "2"), ("1", "3"), ("1", "6"), ("1", "10"), ("2", "1"), ("2", "2")})
+# The ones that refuse the mailbox for good. A full mailbox (X.2.2) may take mail later.
+_HARD_BOUNCES = _RECIPIENT_STATUSES - {("2", "2")}
+
 
 def _account_refusal(code: int, text: str) -> str | None:
     """Why a 4xx or 5xx reply refuses the account rather than one message, or None."""
@@ -367,25 +376,45 @@ def _account_refusal(code: int, text: str) -> str | None:
         return "It asked for a login while sending; check the username and password."
     if "submissionquotaexceeded" in text.lower():  # Microsoft 365
         return quota
+    if "storedrv.submission" in text.lower():  # Microsoft: SendAsDenied, OutboundSpam and the like
+        return (
+            "The provider refused to submit mail for this account (for example sending as another "
+            "address, or a block for suspected spam); check the account."
+        )
     status = _ENHANCED_STATUS.match(text)
     if status is None:
         return None
     if status.groups() == ("5", "4", "5"):  # Gmail: "Daily user sending limit exceeded"
         return quota
-    if status.group(2) == "7" and _LIMIT_WORDS.search(text):
+    _, subject, detail = status.groups()
+    if (
+        subject in ("1", "2", "4", "7")
+        and (subject, detail) not in _RECIPIENT_STATUSES | {("2", "3")}  # 5.2.3: one message is too long
+        and _LIMIT_WORDS.search(text)
+    ):  # such as Microsoft's "550 5.1.90 ... daily limit for message recipients"
         return "It limits how much this account may send; continue later, or send more slowly."
     return None
 
 
-def _mailbox_problem(text: str) -> bool:
-    """Whether a reply's enhanced status names the recipient's address or mailbox (X.1.x, X.2.x).
+def _unknown_user(code: int | None, status: re.Match[str] | None, text: str) -> bool:
+    """A 550 without an enhanced status, or with the generic 5.1.0, whose text says the user is unknown."""
+    if status is not None and (status.group(2), status.group(3)) != ("1", "0"):
+        return False
+    return code == 550 and _UNKNOWN_USER.search(text) is not None
 
-    X.1.7 and X.1.8 are about the sender's address, so they do not count.
+
+def _recipient_problem(code: int | None, text: str) -> bool:
+    """Whether a reply refuses the recipient's address or mailbox rather than the message or the account.
+
+    That is an enhanced status in :data:`_RECIPIENT_STATUSES` (X.1.1, X.1.2,
+    X.1.3, X.1.6, X.1.10, X.2.1, X.2.2), or a 550 that says the user is
+    unknown. X.1.7 and X.1.8 are about the sender's address, and other X.1.x
+    and X.2.x codes are used for account limits, so they do not count.
     """
     status = _ENHANCED_STATUS.match(text)
-    if status is None:
-        return False
-    return status.group(2) == "2" or (status.group(2) == "1" and status.group(3) not in ("7", "8"))
+    if status is not None and (status.group(2), status.group(3)) in _RECIPIENT_STATUSES:
+        return True
+    return _unknown_user(code, status, text)
 
 
 def _enhanced_status(text: str) -> str | None:
@@ -405,19 +434,19 @@ _UNKNOWN_USER = re.compile(
 def _bounced(code: int | None, text: str) -> bool:
     """Whether a reply refuses the recipient's mailbox for good: a hard bounce.
 
-    That is a 5xx reply with enhanced status 5.1.x (a bad or unknown address;
-    5.1.7 and 5.1.8 are about the sender, so they do not count) or 5.2.1 (the
-    mailbox is disabled), or a 550 without an enhanced status whose text says
-    the user is unknown. A full mailbox (5.2.2) and policy refusals (5.7.x)
-    are not bounces: the address exists and may take mail later.
+    That is a 5xx reply with enhanced status 5.1.1, 5.1.2, 5.1.3, 5.1.6 or
+    5.1.10 (a bad, unknown or moved address) or 5.2.1 (the mailbox is
+    disabled), or a 550 without an enhanced status, or with 5.1.0, whose text
+    says the user is unknown. A full mailbox (5.2.2), policy refusals (5.7.x)
+    and account limits that borrow other codes (Microsoft's 5.1.90 daily
+    limit) are not bounces: the address exists and may take mail later.
     """
     if code is None or not 500 <= code < 600:
         return False
     status = _ENHANCED_STATUS.match(text)
-    if status is None:
-        return code == 550 and _UNKNOWN_USER.search(text) is not None
-    kind, subject, detail = status.groups()
-    return kind == "5" and ((subject == "1" and detail not in ("7", "8")) or (subject, detail) == ("2", "1"))
+    if status is not None and status.group(1) == "5" and (status.group(2), status.group(3)) in _HARD_BOUNCES:
+        return True
+    return _unknown_user(code, status, text)
 
 
 def _reply(error: BaseException, main: set[str]) -> tuple[int | None, str]:
