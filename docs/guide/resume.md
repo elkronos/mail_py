@@ -88,6 +88,14 @@ correct even if you've sorted, filtered or appended to the CSV in the
 meantime. Tools that resume "from row N" can silently skip or repeat people
 when the file changes.
 
+With `--allow-duplicates` (`allow_duplicates=True`), one address can have
+several rows, such as one message per course. Each log line then carries a
+`row_key`, a fingerprint of the row's contents, and resume skips only the
+rows the log records, so a run that stopped after Ann's Biology message sends
+her Chemistry one next time. Sorting or adding rows keeps the keys. If a row
+the log records was edited or removed since, its key matches nothing, and
+resume skips every row of that address with a warning, so check them.
+
 A message is logged `uncertain` when the connection drops, the reply is
 garbled, or you press Ctrl-C after its content was sent but before the server
 confirmed it. The server may have delivered it,

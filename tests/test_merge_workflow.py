@@ -1153,3 +1153,69 @@ def test_skipped_rows_are_counted_in_run_end_not_logged(people, fake_smtp, tmp_p
     first_end, second_end = [r for r in read_log(log, all_records=True) if r.get("type") == "run_end"]
     assert first_end["skipped"] == {"limit reached": 2}
     assert second_end["skipped"] == {"already in the send log": 2} and second_end["counts"] == {"sent": 2, "skipped": 2}
+
+
+def _two_courses():
+    return [
+        {"email": "ann@example.org", "first_name": "Ann", "course": "Biology"},
+        {"email": "ann@example.org", "first_name": "Ann", "course": "Chemistry"},
+        {"email": "bo@example.org", "first_name": "Bo", "course": "Biology"},
+    ]
+
+
+COURSE = Template(subject="Your {course} grade", text="Dear {first_name}, here is your {course} grade.")
+
+
+def test_resume_with_duplicates_sends_the_rows_that_were_not_sent(fake_smtp, tmp_path):
+    log = tmp_path / "log.jsonl"
+    rows = _two_courses()
+    fake_smtp.failures = [None, smtplib.SMTPSenderRefused(550, b"5.4.5 Daily user sending limit exceeded", "t")]
+    with pytest.raises(AccountRefusedError):
+        mail_merge(COURSE, rows, sender=SENDER, dry_run=False, transport=gmail(), log_path=log, allow_duplicates=True)
+    assert len({r["row_key"] for r in read_log(log)}) == 2
+
+    again = mail_merge(
+        COURSE, rows, sender=SENDER, dry_run=False, transport=gmail(), log_path=log, resume=True, allow_duplicates=True
+    )
+    assert [(r.status, r.detail) for r in again.results] == [
+        ("skipped", "already in the send log"),
+        ("sent", ""),
+        ("sent", ""),
+    ]
+    subjects = [m["Subject"] for c in fake_smtp.instances for m in c.sent]
+    assert subjects == ["Your Biology grade", "Your Chemistry grade", "Your Biology grade"]  # Ann's Biology once
+
+
+def test_an_edited_duplicate_row_skips_all_rows_of_that_address(fake_smtp, tmp_path):
+    log = tmp_path / "log.jsonl"
+    rows = _two_courses()
+    mail_merge(COURSE, rows[:1], sender=SENDER, dry_run=False, transport=gmail(), log_path=log, allow_duplicates=True)
+    rows[0] = dict(rows[0], first_name="Annie")  # the Biology row was edited after it was sent
+    report = mail_merge(COURSE, rows, sender=SENDER, log_path=log, resume=True, allow_duplicates=True)
+    assert [r.status for r in report.results] == ["skipped", "skipped", "dry_run"]
+    assert [i.message for i in report.issues if "rows are skipped" in i.message] == [
+        "the log records a message to ann@example.org for a row that is not in the data any more (edited or "
+        "removed), so all its rows are skipped; check them"
+    ]
+
+
+def test_an_identical_duplicate_row_is_sent_on_resume(fake_smtp, tmp_path):
+    log = tmp_path / "log.jsonl"
+    rows = [_two_courses()[0]] * 2
+    mail_merge(
+        COURSE, rows, sender=SENDER, dry_run=False, transport=gmail(), log_path=log, allow_duplicates=True, limit=1
+    )
+    again = mail_merge(
+        COURSE, rows, sender=SENDER, dry_run=False, transport=gmail(), log_path=log, resume=True, allow_duplicates=True
+    )
+    assert [r.status for r in again.results] == ["skipped", "sent"]
+    keys = [r["row_key"] for r in read_log(log)]
+    assert keys[1] == keys[0] + "-2"
+
+
+def test_an_older_record_without_a_row_skips_every_row_of_its_address(fake_smtp, tmp_path):
+    log = tmp_path / "log.jsonl"
+    log.write_text(json.dumps({"to": "ann@example.org", "status": "sent"}) + "\n", encoding="utf-8")
+    report = mail_merge(COURSE, _two_courses(), sender=SENDER, log_path=log, resume=True, allow_duplicates=True)
+    assert [r.status for r in report.results] == ["skipped", "skipped", "dry_run"]  # an older record names no row
+    assert any("without naming its row" in i.message for i in report.issues)

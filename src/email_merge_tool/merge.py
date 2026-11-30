@@ -384,14 +384,14 @@ def mail_merge(
             elif not skip & keys:
                 note = f"none of its {len(skip)} address(es) is in the recipient data"
                 issues.append(Issue(None, "warning", note, where="exclude list"))
-    already: set[str] = set()
+    already: Mapping[str, set[str | None]] = {}  # logged address -> the row keys it was sent for
     orphaned: set[str] = set()  # in `already` only through a 'sending' record without an outcome
     bounced: set[str] = set()  # resume skips these too, unless retry_bounced
     if log_path is not None:
         state, log_issues = _check_send_log(Path(log_path), resume, retry_bounced, keys)
         issues[:0] = [i for i in log_issues if i.severity == "error"]
         issues += [i for i in log_issues if i.severity != "error"]
-        already, orphaned = set(state.delivered), state.orphaned
+        already, orphaned = state.delivered, state.orphaned
         if resume:
             issues += _template_changes(state.last_run, tpls, Path(log_path))
         if resume and not retry_bounced:
@@ -472,6 +472,7 @@ def mail_merge(
         variants = [next(iter(tpls))] * len(records)
 
     rows: list[_Planned] = []
+    row_keys = _row_keys(records)
     large: list[tuple[int, int]] = []  # (row, size) of messages over LARGE_MESSAGE
     large_html: list[tuple[int, int]] = []  # (row, size) of HTML parts over LARGE_HTML
     row_warnings: list[Issue] = []
@@ -539,7 +540,7 @@ def mail_merge(
                 message,
                 size,
                 envelope,
-                None,
+                row_keys[row - 1],
                 _header_addresses(message, "Cc"),
                 _header_addresses(message, "Bcc"),
             )
@@ -566,8 +567,13 @@ def mail_merge(
     report.issues += row_warnings
 
     if not resume:
-        already, orphaned, bounced = set(), set(), set()
-    planned = _plan(rows, skip=skip, already=already, orphaned=orphaned, bounced=bounced)
+        already, orphaned, bounced = {}, set(), set()
+    planned, plan_issues = _plan(
+        rows, skip=skip, already=already, orphaned=orphaned, bounced=bounced, allow_duplicates=allow_duplicates
+    )
+    for issue in plan_issues:
+        logger.warning("%s", issue)
+    report.issues += plan_issues
     if resume and log_path is not None:
         again = _repeat_issue(planned, state.accepted_before)
         if again is not None:
@@ -591,9 +597,11 @@ def mail_merge(
             issue = _reuse_issue(Path(log_path), current)
             raise DataError(_describe([issue]), [issue])
         if resume:
-            already, orphaned = current, state.orphaned
+            already, orphaned = state.delivered, state.orphaned
             bounced = set() if retry_bounced else state.bounced
-            planned = _plan(rows, skip=skip, already=already, orphaned=orphaned, bounced=bounced)
+            planned, _ = _plan(
+                rows, skip=skip, already=already, orphaned=orphaned, bounced=bounced, allow_duplicates=allow_duplicates
+            )
 
     attempts = [p for p in planned if p.reason is None]
     now = attempts if limit is None else attempts[:limit]  # the rest is left for a later run
@@ -662,7 +670,12 @@ def mail_merge(
             message = _message_of(planned_row)
             variant_label = _label(planned_row, tpls)
             stop: FatalSendError | None = None
-            row_fields = {"run_id": run_id, "cc": planned_row.cc, "bcc": planned_row.bcc}
+            row_fields = {
+                "run_id": run_id,
+                "cc": planned_row.cc,
+                "bcc": planned_row.bcc,
+                "row_key": planned_row.row_key,
+            }
             if planned_row.reason is not None:  # skipped rows are counted in run_end, not logged one by one
                 result = Result(to, "skipped", variant_label, detail=planned_row.reason)
             elif limit is not None and delivered >= limit:
@@ -1130,26 +1143,68 @@ def _plan(
     rows: Sequence[_Planned],
     *,
     skip: Collection[str],
-    already: Collection[str],
+    already: Mapping[str, Collection[str | None]],
     orphaned: Collection[str],
     bounced: Collection[str],
-) -> list[_Planned]:
-    """``rows`` with each one's skip detail filled in (``reason``), None for a row to send.
+    allow_duplicates: bool = False,
+) -> tuple[list[_Planned], list[Issue]]:
+    """``rows`` with each one's skip detail filled in (``reason``), None for a row to send, and warnings.
 
     The first that applies wins: excluded, already in the send log, a
     'sending' record without an outcome (:data:`ORPHANED`), bounced.
+    ``already`` maps each logged address to the row keys it was sent for.
+    Without ``allow_duplicates`` an address in the log skips its row. With
+    it, only the rows whose key the log records are skipped, so a resumed
+    run sends an address's remaining rows; when a logged row key matches
+    no row (the row was edited or removed) or is missing (an older log),
+    every row of that address is skipped, with a warning.
     """
+    keys_of: dict[str, set[str | None]] = {}
+    for p in rows:
+        keys_of.setdefault(p.key, set()).add(p.row_key)
+    issues: list[Issue] = []
+    unmatched: set[str] = set()
     planned = []
     for p in rows:
         reason = None
+        logged = already.get(p.key)
         if p.key in skip:
             reason = "excluded"
-        elif p.key in already:
-            reason = ORPHANED if p.key in orphaned else ALREADY
-        elif p.key in bounced:
+        elif logged:
+            whole = not allow_duplicates or None in logged or not set(logged) <= keys_of[p.key]
+            if whole and allow_duplicates and p.key not in unmatched:
+                unmatched.add(p.key)
+                if None in logged:
+                    note = f"the log records a message to {p.to} without naming its row (an earlier version)"
+                else:
+                    note = (
+                        f"the log records a message to {p.to} for a row that is not in the data any more "
+                        "(edited or removed)"
+                    )
+                issues.append(
+                    Issue(None, "warning", note + ", so all its rows are skipped; check them", where="send log")
+                )
+            if whole or p.row_key in logged:
+                reason = ORPHANED if p.key in orphaned else ALREADY
+        if reason is None and p.key in bounced:
             reason = BOUNCED
         planned.append(p._replace(reason=reason))
-    return planned
+    return planned, issues
+
+
+def _row_keys(records: Sequence[Mapping[str, object]]) -> list[str]:
+    """A key for each row from its contents: 16 hex digits of a SHA-256, and ``-N`` for the N-th identical row.
+
+    Sorting rows or adding others keeps every row's key; editing a row changes it.
+    """
+    seen: dict[str, int] = {}
+    keys = []
+    for record in records:
+        digest = hashlib.sha256(json.dumps(record, sort_keys=True, ensure_ascii=True, default=str).encode()).hexdigest()
+        key = digest[:16]
+        seen[key] = seen.get(key, 0) + 1
+        keys.append(key if seen[key] == 1 else f"{key}-{seen[key]}")
+    return keys
 
 
 def _message_of(p: _Planned) -> EmailMessage:
