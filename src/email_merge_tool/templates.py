@@ -625,7 +625,9 @@ class Template:
           ``+``, ``&``, ``#`` or a space: a warning suggesting ``{email!url}``.
         * an HTML body that is mostly images (fewer than 5 words of text),
           ``<img>`` without ``alt``, ``<html>`` without ``lang``, and layout
-          tables (no ``<th>``) without ``role="presentation"``.
+          tables (no ``<th>``) without ``role="presentation"``, and an HTML
+          body without a text version whose generated text part would be
+          empty.
         * text and HTML bodies that use different placeholders, other than
           those in the subject.
         * a body whose first line looks like a header (``Cc: ...``), which is
@@ -642,6 +644,12 @@ class Template:
                 issues += _brace_issues(text, columns, where)
         if self.html is not None:
             issues += _html_issues(self.html, where)
+            if self.text is None and not html_to_text(self.html).strip():
+                note = (
+                    "the plain-text part made from the HTML body is empty; add a text version, or check for an "
+                    "unclosed <style> or <script>"
+                )
+                issues.append(Issue(None, "warning", note, where=where))
             if self.text is not None:
                 shown = placeholders(self.subject)  # every reader sees the subject
                 only_html = sorted(placeholders(self.html) - placeholders(self.text) - shown)
@@ -922,49 +930,219 @@ def _html_issues(markup: str, where: str) -> list[Issue]:
     return [Issue(None, "warning", note, where=where) for note in notes]
 
 
+# An HTML comment, Outlook's conditional blocks included; an unclosed one runs to the end.
+_COMMENT = re.compile(r"<!--.*?(?:-->|\Z)", re.DOTALL)
+
+# Inline styles that hide an element from readers, as preheaders use.
+_HIDDEN_STYLE = re.compile(r"display\s*:\s*none|mso-hide\s*:\s*all", re.IGNORECASE)
+
+# Elements that have no end tag.
+_VOID = frozenset(
+    {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source", "track", "wbr"}
+)
+
+
 class _TextExtractor(HTMLParser):
-    _BLOCK = {"p", "div", "br", "li", "tr", "h1", "h2", "h3", "h4", "h5", "h6", "table", "ul", "ol"}
-    _SKIP = {"script", "style", "head", "title"}
+    """The text of an HTML body laid out as plain text.
+
+    Block elements become line breaks or blank lines, list items get ``-`` or
+    their number, the cells of a table row are joined by `` | ``, links are
+    followed by their address, and images by their ``alt`` text. Scripts,
+    styles, the head and hidden elements are left out.
+
+    Attributes are named ``_txt_*`` because HTMLParser keeps private state of
+    its own under other ``_`` names, which differ between Python versions.
+    """
+
+    # Elements set off by a blank line, and those that start a new line.
+    _PARAGRAPH = frozenset("p h1 h2 h3 h4 h5 h6 table blockquote pre hr dl figure ul ol".split())
+    _LINE = frozenset(
+        "div li tr dt dd section article header footer main nav aside address center caption figcaption details "
+        "summary form fieldset".split()
+    )
+    _SKIP = frozenset({"script", "style", "head", "title", "template"})
 
     def __init__(self) -> None:
         super().__init__(convert_charrefs=True)
-        self.parts: list[str] = []
-        self._skip = 0
-        self._href: list[str | None] = []
+        self._txt_out: list[str] = []
+        self._txt_owed = 0  # line breaks to write before the next text
+        self._txt_skip: list[str] = []  # open elements whose content is left out
+        self._txt_hidden: tuple[str, int] | None = None  # a hidden element's tag and nesting depth
+        self._txt_links: list[tuple[str, list[str]]] = []  # each open <a>: its href and the text it shows
+        self._txt_lists: list[list[Any]] = []  # each open list: its tag and the last item number
+        self._txt_tables: list[bool] = []  # each open table: whether the current row has shown text
+        self._txt_separator = False  # a cell started after one with text: write " | " before more text
+        self._txt_pre = 0
+
+    def text(self) -> str:
+        lines = [line.rstrip() for line in "".join(self._txt_out).split("\n")]
+        return re.sub(r"\n{3,}", "\n\n", "\n".join(lines)).strip("\n") + "\n"
+
+    def _break(self, count: int) -> None:
+        self._txt_owed = max(self._txt_owed, count)
+
+    def _emit(self, text: str, *, indent: bool = False) -> None:
+        """Write ``text`` after any owed line breaks; spaces at the start of a line are dropped."""
+        out = self._txt_out
+        if not self._txt_pre and not indent and (self._txt_owed or not out or out[-1].endswith((" ", "\n"))):
+            text = text.lstrip(" ")
+        if not text:
+            return
+        if self._txt_owed and out:
+            out.append("\n" * self._txt_owed)
+        self._txt_owed = 0
+        out.append(text)
+
+    def _show(self, data: str) -> None:
+        """Write text from the document, after the separator a new table cell owes."""
+        if not data.strip():
+            self._emit(data)
+            return
+        if self._txt_separator:
+            self._txt_separator = False
+            at_line_start = self._txt_owed or not self._txt_out or self._txt_out[-1].endswith("\n")
+            if not at_line_start:
+                self._emit(" | ")
+        if self._txt_tables:
+            self._txt_tables[-1] = True
+        for _, shown in self._txt_links:
+            shown.append(data)
+        self._emit(data)
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        values = {name: value or "" for name, value in attrs}
+        if tag == "body":
+            self._txt_skip.clear()  # also ends a <head> that was never closed
+            return
+        if self._txt_hidden is not None:
+            hidden, depth = self._txt_hidden
+            if tag == hidden and tag not in _VOID:
+                self._txt_hidden = (hidden, depth + 1)
+            return
         if tag in self._SKIP:
-            self._skip += 1
-        elif tag in self._BLOCK:
-            self.parts.append("\n")
-        if tag == "li":
-            self.parts.append("- ")
-        if tag == "a":
-            self._href.append(dict(attrs).get("href"))
+            self._txt_skip.append(tag)
+            return
+        if self._txt_skip:
+            return
+        if "hidden" in values or _HIDDEN_STYLE.search(values.get("style", "")):
+            if tag not in _VOID:
+                self._txt_hidden = (tag, 1)
+            return
+        if tag == "br":
+            if self._txt_owed:
+                self._txt_owed += 1
+            else:
+                self._txt_out.append("\n")
+            return
+        if tag in ("td", "th"):
+            if self._txt_tables and self._txt_tables[-1]:
+                self._txt_separator = True
+            return
+        if tag in ("ul", "ol"):
+            self._break(1 if self._txt_lists else 2)
+            start = values.get("start", "").strip()
+            self._txt_lists.append([tag, int(start) - 1 if start.isdigit() else 0])
+        elif tag in self._PARAGRAPH:
+            self._break(2)
+        elif tag in self._LINE:
+            self._break(1)
+        if tag == "table":
+            self._txt_tables.append(False)
+        elif tag == "tr":
+            self._txt_separator = False
+            if self._txt_tables:
+                self._txt_tables[-1] = False
+        elif tag == "pre":
+            self._txt_pre += 1
+        elif tag == "li":
+            indent = "  " * max(0, len(self._txt_lists) - 1)
+            if self._txt_lists and self._txt_lists[-1][0] == "ol":
+                self._txt_lists[-1][1] += 1
+                self._emit(f"{indent}{self._txt_lists[-1][1]}. ", indent=True)
+            else:
+                self._emit(f"{indent}- ", indent=True)
+        elif tag == "img":
+            alt = " ".join(values.get("alt", "").split())
+            if alt:
+                self._show(f" {alt} ")
+        elif tag == "a":
+            self._txt_links.append((values.get("href", ""), []))
+        elif tag == "hr":
+            self._emit("-" * 20)
+            self._break(2)
+
+    def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        self.handle_starttag(tag, attrs)
+        if tag not in _VOID:
+            self.handle_endtag(tag)
 
     def handle_endtag(self, tag: str) -> None:
+        if self._txt_hidden is not None:
+            hidden, depth = self._txt_hidden
+            if tag == hidden:
+                self._txt_hidden = (hidden, depth - 1) if depth > 1 else None
+            return
         if tag in self._SKIP:
-            self._skip = max(0, self._skip - 1)
-        elif tag in self._BLOCK:
-            self.parts.append("\n")
-        if tag == "a" and self._href:
-            href = self._href.pop()
-            if href and not href.startswith(("#", "mailto:")):
-                self.parts.append(f" ({href})")
+            if tag in self._txt_skip:
+                while self._txt_skip.pop() != tag:
+                    pass
+            return
+        if self._txt_skip or tag in _VOID:
+            return
+        if tag in ("ul", "ol"):
+            self._break(1 if len(self._txt_lists) > 1 else 2)
+            if self._txt_lists:
+                self._txt_lists.pop()
+        elif tag in self._PARAGRAPH:
+            self._break(2)
+        elif tag in self._LINE:
+            self._break(1)
+        if tag == "table" and self._txt_tables:
+            self._txt_tables.pop()
+        elif tag == "pre":
+            self._txt_pre = max(0, self._txt_pre - 1)
+        elif tag == "a" and self._txt_links:
+            href, parts = self._txt_links.pop()
+            shown = " ".join("".join(parts).split())
+            target = _link_target(href)
+            if target and target != shown and f"mailto:{target}" != shown:
+                self._show(f" ({target})" if shown else f" {target}")
 
     def handle_data(self, data: str) -> None:
-        if not self._skip:
-            self.parts.append(re.sub(r"\s+", " ", data))
+        if self._txt_skip or self._txt_hidden is not None:
+            return
+        self._show(data if self._txt_pre else re.sub(r"\s+", " ", data))
+
+
+def _link_target(href: str) -> str:
+    """What the plain text shows for a link to ``href``: a web address, a mail address, a phone number, or ``""``."""
+    href = href.strip()
+    scheme, colon, rest = href.partition(":")
+    scheme = scheme.lower() if colon else ""
+    if scheme in ("http", "https"):
+        return href
+    if scheme == "mailto":
+        return urllib.parse.unquote(rest.split("?", 1)[0])
+    if scheme == "tel":
+        return rest
+    return ""  # a fragment, a relative link, javascript: and other schemes mean nothing in plain text
 
 
 def html_to_text(markup: str) -> str:
     """Produce a readable plain-text version of an HTML body.
 
-    Links are kept as ``text (url)`` so the plain-text alternative remains usable.
+    Paragraphs, headings and tables are separated by blank lines, and
+    ``<div>``, ``<br>`` and table rows start new lines. List items start with
+    ``-`` or their number, and the cells of a table row are joined by
+    `` | `` (empty spacer cells are left out). Links are kept as
+    ``text (url)``; a ``mailto:`` link shows the address and a ``tel:`` link
+    the number, while ``javascript:``, relative and ``#`` links show only
+    their text. Images show their ``alt`` text. Scripts, styles, the
+    ``<head>``, comments (Outlook's conditional blocks included) and elements
+    hidden with ``display:none``, ``mso-hide:all`` or ``hidden``, such as a
+    preheader, are left out.
     """
     parser = _TextExtractor()
-    parser.feed(markup)
+    parser.feed(_COMMENT.sub("", markup))
     parser.close()
-    text = "".join(parser.parts)
-    lines = [line.strip() for line in text.splitlines()]
-    return re.sub(r"\n{3,}", "\n\n", "\n".join(lines)).strip() + "\n"
+    return parser.text()

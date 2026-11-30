@@ -103,8 +103,142 @@ def test_text_plus_html_pair(tmp_path):
     assert h.html and h.text is None
 
 
-def test_html_to_text_lists():
-    assert html_to_text("<ul><li>a</li><li>b</li></ul>").strip() == "- a\n\n- b"
+def test_html_to_text_lists_are_tight_and_ordered_lists_numbered():
+    assert html_to_text("<ul><li>a</li><li>b</li></ul>") == "- a\n- b\n"
+    assert html_to_text("<ol><li>one</li><li>two</li></ol>") == "1. one\n2. two\n"
+    assert html_to_text('<ol start="3"><li>c</li><li>d</li></ol>') == "3. c\n4. d\n"
+    nested = "<p>Intro</p><ul><li>a</li><li>b<ul><li>b1</li></ul></li></ul><p>End</p>"
+    assert html_to_text(nested) == "Intro\n\n- a\n- b\n  - b1\n\nEnd\n"
+
+
+@pytest.mark.parametrize(
+    ("markup", "expected"),
+    [
+        ("<table><tr><td>A</td><td>B</td></tr></table>", "A | B\n"),
+        (
+            "<table><tr><th>Name</th><th>Score</th></tr><tr><td>Ann</td><td>9</td></tr></table>",
+            "Name | Score\nAnn | 9\n",
+        ),
+        ("<table><tr><td></td><td>Only</td><td>&nbsp;</td></tr></table>", "Only\n"),
+        ("<table><tr><td><table><tr><td>In</td></tr></table></td><td>Out</td></tr></table>", "In\n\nOut\n"),
+        ("a<br/>b", "a\nb\n"),
+        ("a<br>b</br>", "a\nb\n"),
+        ("a<br><br>b", "a\n\nb\n"),
+        ("<section>One</section><article>Two</article>", "One\nTwo\n"),
+        ("a<hr>b", "a\n\n--------------------\n\nb\n"),
+        ("<blockquote>q</blockquote>after", "q\n\nafter\n"),
+        ("<pre>line1\n  line2</pre>", "line1\n  line2\n"),
+        ("<div>a</div><div>b</div>", "a\nb\n"),
+        ("<p>a</p><p>b</p>", "a\n\nb\n"),
+        ("Hello <b>Ann</b>,\n  <i>welcome</i>.", "Hello Ann, welcome.\n"),
+        ("<p>A &amp; B&nbsp;&eacute; &#8212;</p>", "A & B é —\n"),
+    ],
+)
+def test_html_to_text_tables_breaks_and_blocks(markup, expected):
+    assert html_to_text(markup) == expected
+
+
+@pytest.mark.parametrize(
+    ("markup", "expected"),
+    [
+        ('<img alt="Logo" src="x.png">Text', "Logo Text\n"),
+        ('<img alt="" src="x.png">Text', "Text\n"),
+        ('Read <a href="https://x.org/a">the report</a> now.', "Read the report (https://x.org/a) now.\n"),
+        ('<a href="mailto:a@x.org?subject=Hi">Contact us</a>', "Contact us (a@x.org)\n"),
+        ('<a href="mailto:a@x.org">a@x.org</a>', "a@x.org\n"),
+        ('<a href="tel:+15550100">Call</a>', "Call (+15550100)\n"),
+        ('<a href="https://x.org">https://x.org</a>', "https://x.org\n"),
+        ('<a href="https://x.org"><img src="b.png" alt=""></a>', "https://x.org\n"),
+        ('<a href="https://x.org"><img src="b.png" alt="Shop"></a>', "Shop (https://x.org)\n"),
+        ('<a href="javascript:alert(1)">x</a>', "x\n"),
+        ('<a href="/relative">x</a> <a href="#top">y</a>', "x y\n"),
+        ('<div style="display: none !important">hidden pre</div><p>Body</p>', "Body\n"),
+        ("<div hidden><div>x</div>still hidden</div>shown", "shown\n"),
+        ('<span style="mso-hide:all">Outlook hides this</span>All', "All\n"),
+        ("<!--[if mso]><p>Outlook only</p><![endif]--><p>All</p>", "All\n"),
+        ("<!--[if !mso]><!--><p>Others</p><!--<![endif]-->", "Others\n"),
+        ("<p>a</p><script>var x = '<p>';</script><style>p { color: red }</style><template>t</template>", "a\n"),
+    ],
+)
+def test_html_to_text_links_images_and_hidden_content(markup, expected):
+    assert html_to_text(markup) == expected
+
+
+def test_html_to_text_survives_a_missing_head_end_and_an_unclosed_comment():
+    assert html_to_text("<html><head><title>T</title><body>Hello") == "Hello\n"
+    assert html_to_text("Hi<!-- x <p>more") == "Hi\n"
+
+
+NEWSLETTER = """<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Lab news</title>
+  <style>td { padding: 0 } .btn { color: #fff }</style>
+</head>
+<body>
+<div style="display:none;max-height:0">Spring results and the summer schedule</div>
+<!--[if mso]><table role="presentation"><tr><td width="600"><![endif]-->
+<table role="presentation" width="100%">
+  <tr>
+    <td><img src="https://example.org/logo.png" alt="Field Lab" width="120"></td>
+    <td></td>
+    <td><a href="https://example.org/web/42">View in browser</a></td>
+  </tr>
+</table>
+<h1>Spring&nbsp;results</h1>
+<p>Dear Ann,<br>thank you for taking part.</p>
+<ol>
+  <li>Survey closed with <b>412</b> answers.</li>
+  <li>Interviews start in June.</li>
+</ol>
+<p><a href="https://example.org/report?id=7&amp;lang=en" class="btn">Read the report</a></p>
+<hr>
+<table role="presentation">
+  <tr><td>Questions?</td><td><a href="mailto:lab@example.org?subject=Spring">Write to us</a></td></tr>
+  <tr><td>Phone</td><td><a href="tel:+15550100">+15550100</a></td></tr>
+</table>
+<p style="font-size:12px">You get this because you joined the panel.
+  <a href="https://example.org/unsubscribe?u=ann">Unsubscribe</a> &middot; <a href="#top">Top</a></p>
+<!--[if mso]></td></tr></table><![endif]-->
+<script>track()</script>
+</body>
+</html>
+"""
+
+NEWSLETTER_TEXT = """\
+Field Lab | View in browser (https://example.org/web/42)
+
+Spring results
+
+Dear Ann,
+thank you for taking part.
+
+1. Survey closed with 412 answers.
+2. Interviews start in June.
+
+Read the report (https://example.org/report?id=7&lang=en)
+
+--------------------
+
+Questions? | Write to us (lab@example.org)
+Phone | +15550100
+
+You get this because you joined the panel. Unsubscribe (https://example.org/unsubscribe?u=ann) · Top
+"""
+
+
+def test_html_to_text_newsletter_corpus():
+    assert html_to_text(NEWSLETTER) == NEWSLETTER_TEXT
+
+
+def test_lint_warns_when_the_generated_text_part_is_empty():
+    t = Template(subject="s", html='<img src="https://x.org/a.png">')
+    notes = [issue.message for issue in t.lint()]
+    assert any("plain-text part made from the HTML body is empty" in note for note in notes)
+    assert not any("plain-text part" in i.message for i in Template(subject="s", html="<p>Hi</p>").lint())
+    with_text = Template(subject="s", text="Hi", html='<img src="https://x.org/a.png">')
+    assert not any("plain-text part" in i.message for i in with_text.lint())
 
 
 def test_template_is_hashable_and_its_headers_are_read_only():

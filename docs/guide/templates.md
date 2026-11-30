@@ -186,6 +186,7 @@ warnings are shown and the run goes on.
 | A placeholder inside a link whose value has `+`, `&`, `#`, `?`, `%`, quotes or spaces, without `!url` (see [Links](#links)) | warning |
 | HTML that is mostly images (fewer than 5 words of text) | warning |
 | `<img>` without `alt`, `<html>` without `lang`, a layout `<table>` without `role="presentation"` | warning |
+| An HTML body without a text version whose generated text part is empty (see [text and HTML together](#text-and-html-together)) | warning |
 | Text and HTML bodies that use different placeholders (those in the subject excepted) | warning |
 | A body whose first line looks like a header, such as `Cc: ...` | warning |
 | An HTML part over 90 KB, which Gmail clips (see [deliverability](deliverability.md#message-size-and-clipping)) | warning |
@@ -296,7 +297,27 @@ On the CLI, use `-t letter.txt --html letter.html`. With several templates, give
 `--html` once per `-t`, in the same order.
 
 An HTML-only template gets an automatic plain-text alternative, which is better
-than nothing, but a hand-written text version reads better.
+than nothing, but a hand-written text version reads better. The generated text
+keeps the layout readers need:
+
+- paragraphs, headings and tables are separated by blank lines, and `<br>`,
+  `<div>` and table rows start new lines;
+- the cells of a table row are joined by ` | `, and empty spacer cells are
+  left out;
+- list items start with `- `, or with their number in an `<ol>`, and nested
+  lists are indented;
+- links are written as `text (https://...)`, a `mailto:` link as
+  `text (address)` and a `tel:` link as `text (number)`; a link whose text is
+  its address is written once, and `javascript:`, relative and `#` links keep
+  only their text;
+- images are replaced by their `alt` text;
+- scripts, styles, the `<head>`, comments (Outlook's `<!--[if mso]>` blocks
+  included) and elements hidden with `display:none`, `mso-hide:all` or
+  `hidden`, such as a preheader, are left out.
+
+When that text comes out empty, for example for an HTML body that is only an
+image without `alt` text, validation warns: add a text version, or check the
+HTML for an unclosed `<style>` or `<script>`, which hides everything after it.
 
 ## Templates in code
 
