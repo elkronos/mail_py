@@ -556,6 +556,15 @@ class Template:
             raise TemplateError("a template needs a text body, an HTML body, or both")
         if not subject.strip():
             raise TemplateError(f"template {name!r} has an empty subject")
+        if html is not None and text is not None and not text.strip():
+            text = None  # generated from the HTML, instead of an empty text part
+        html_blank = html is not None and not _shows_content(html)
+        if (text is None or not text.strip()) and (html is None or html_blank):
+            raise TemplateError(f"template {name!r} has an empty body")
+        if html_blank:
+            raise TemplateError(
+                f"template {name!r}: the HTML body shows no text or images; leave html out to send plain text only"
+            )
         normalized: dict[str, str] = {}
         for key, value in (headers or {}).items():
             canonical = header_name(key)
@@ -611,6 +620,11 @@ class Template:
         * a placeholder inside a web link (``https://x.org/?e={email}``) whose
           value in some record has a character that changes the link, such as
           ``+``, ``&``, ``#`` or a space: a warning suggesting ``{email!url}``.
+        * an HTML body that is mostly images (fewer than 5 words of text),
+          ``<img>`` without ``alt``, ``<html>`` without ``lang``, and layout
+          tables (no ``<th>``) without ``role="presentation"``.
+        * text and HTML bodies that use different placeholders, other than
+          those in the subject.
         * a body whose first line looks like a header (``Cc: ...``), which is
           sent as text.
 
@@ -623,6 +637,23 @@ class Template:
             columns = set().union(*(record.keys() for record in records))
             for text in (self.subject, self.text, self.html, *self.headers.values()):
                 issues += _brace_issues(text, columns, where)
+        if self.html is not None:
+            issues += _html_issues(self.html, where)
+            if self.text is not None:
+                shown = placeholders(self.subject)  # every reader sees the subject
+                only_html = sorted(placeholders(self.html) - placeholders(self.text) - shown)
+                only_text = sorted(placeholders(self.text) - placeholders(self.html) - shown)
+                sides = [
+                    f"only the {kind} has {', '.join('{' + name + '}' for name in names)}"
+                    for kind, names in (("HTML", only_html), ("text", only_text))
+                    if names
+                ]
+                if sides:
+                    note = (
+                        f"the text and HTML bodies use different placeholders: {'; '.join(sides)}; readers whose "
+                        "client shows the other version do not see these values"
+                    )
+                    issues.append(Issue(None, "warning", note, where=where))
         for kind, body in (("text", self.text), ("HTML", self.html)):
             first = next((line.strip() for line in (body or "").split("\n") if line.strip()), "")
             if ":" in first and _is_header_name(first.split(":", 1)[0]):
@@ -688,6 +719,8 @@ class Template:
             text_body = fill(self.text, record, escape_html=False)
         else:
             text_body = html_to_text(html_body or "")
+        if not text_body.strip() and (html_body is None or not _HtmlFacts.of(html_body).images):
+            raise TemplateError("the message body is empty once the placeholders are filled in")
         return RenderedMessage(to=to, subject=subject, text=text_body, html=html_body, headers=headers)
 
 
@@ -794,6 +827,84 @@ def _read(path: Path) -> str:
         raise TemplateError(f"template file not found: {path}") from None
     except UnicodeDecodeError as exc:
         raise TemplateError(f"{path} is not valid UTF-8: {exc}") from None
+
+
+class _HtmlFacts(HTMLParser):
+    """What an HTML body shows: its words of visible text, images, and accessibility attributes."""
+
+    _HIDDEN = {"script", "style", "head", "title"}
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.words = 0
+        self.images = 0
+        self.images_without_alt = 0
+        self.html_without_lang = False
+        self.tables_without_role = 0
+        self.header_cells = 0
+        self._hidden = 0
+
+    @classmethod
+    def of(cls, markup: str) -> _HtmlFacts:
+        facts = cls()
+        facts.feed(markup)
+        facts.close()
+        return facts
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        names = {name for name, _ in attrs}
+        if tag in self._HIDDEN:
+            self._hidden += 1
+        elif tag == "img":
+            self.images += 1
+            self.images_without_alt += "alt" not in names
+        elif tag == "html":
+            self.html_without_lang = "lang" not in names
+        elif tag == "table":
+            self.tables_without_role += "role" not in names
+        elif tag == "th":
+            self.header_cells += 1
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag in self._HIDDEN:
+            self._hidden = max(0, self._hidden - 1)
+
+    def handle_data(self, data: str) -> None:
+        if not self._hidden:
+            self.words += len(data.split())
+
+
+def _shows_content(markup: str) -> bool:
+    """Whether an HTML body shows any text or image."""
+    facts = _HtmlFacts.of(markup)
+    return bool(facts.words or facts.images)
+
+
+def _html_issues(markup: str, where: str) -> list[Issue]:
+    """Warnings about an HTML body: mostly images, and missing alt, lang and table roles."""
+    facts = _HtmlFacts.of(markup)
+    notes = []
+    if facts.images and facts.words < 5:
+        notes.append(
+            f"the HTML body is mostly images ({facts.words} word(s) of text); spam filters score image-only mail "
+            "higher, and readers who block images see nothing"
+        )
+    if facts.images_without_alt:
+        notes.append(
+            f"{facts.images_without_alt} <img> tag(s) have no alt attribute, so screen readers read out the file "
+            'name; describe each image in alt, or use alt="" for decorative images'
+        )
+    if facts.html_without_lang:
+        notes.append(
+            "the <html> tag has no lang attribute, so screen readers may use the wrong language; add one, such as "
+            '<html lang="en">'
+        )
+    if facts.tables_without_role and not facts.header_cells:
+        notes.append(
+            f"{facts.tables_without_role} <table> tag(s) have no role and the HTML has no <th>, so they look like "
+            'layout tables; add role="presentation" so screen readers do not announce rows and columns'
+        )
+    return [Issue(None, "warning", note, where=where) for note in notes]
 
 
 class _TextExtractor(HTMLParser):

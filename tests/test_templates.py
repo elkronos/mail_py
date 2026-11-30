@@ -225,7 +225,7 @@ def test_lint_warns_about_link_values_that_need_url_encoding():
         {"email": "bo+news@example.org", "name": "Bo Chen", "id": "2#3", "ok": "", "link": ""},
         {"email": "cy@example.org", "name": "Cy", "id": "3", "ok": "", "link": ""},
     ]
-    assert [str(i) for i in t.lint(rows)] == [
+    assert [str(i) for i in t.lint(rows) if "inside a link" in i.message] == [
         "warning: template 'news': {email} is inside a link, and 1 row(s) have a value with characters that change "
         "the link, such as row 2: 'bo+news@example.org'; write {email!url} to percent-encode the value",
         "warning: template 'news': {id} is inside a link, and 1 row(s) have a value with characters that change "
@@ -233,7 +233,7 @@ def test_lint_warns_about_link_values_that_need_url_encoding():
         "warning: template 'news': {name} is inside a link, and 1 row(s) have a value with characters that change "
         "the link, such as row 2: 'Bo Chen'; write {name!url} to percent-encode the value",
     ]
-    assert t.lint() == [] and t.lint([rows[0], rows[2]]) == []
+    assert not [i for i in t.lint() + t.lint([rows[0], rows[2]]) if "inside a link" in i.message]
 
 
 def test_display_name_values_are_quoted_in_address_headers():
@@ -351,3 +351,65 @@ def test_lint_suggests_renaming_a_column_that_is_not_a_name():
         "{First Name} is not a placeholder and would be sent as written; rename the column 'First Name' to "
         "First_Name to use it"
     ]
+
+
+def test_blank_bodies_are_refused_or_generated():
+    for body in ({"text": ""}, {"text": "  \n"}, {"html": ""}, {"html": "<p> </p>"}, {"text": " ", "html": "<p></p>"}):
+        with pytest.raises(TemplateError, match="template 'default' has an empty body"):
+            Template(subject="s", **body)
+    with pytest.raises(TemplateError, match="the HTML body shows no text or images; leave html out"):
+        Template(subject="s", text="Hello", html="<html><body><p>&nbsp;</p></body></html>")
+    t = Template(subject="s", text=" \n", html="<p>Hi {first_name}, welcome to the spring program</p>")
+    assert t.text is None
+    assert t.render({"email": "a@example.org", "first_name": "Ann"}).text.strip() == (
+        "Hi Ann, welcome to the spring program"
+    )
+    assert Template(subject="s", html='<img src="https://example.org/card.png" alt="Card">').text is None
+
+
+def test_lint_html_accessibility_and_image_only():
+    image_only = Template(
+        subject="s",
+        html='<html><body><table><tr><td><a href="https://example.org/?id=1"><img src="https://example.org/b.png">'
+        "</a> Hi there</td></tr></table></body></html>",
+    )
+    assert [i.message for i in image_only.lint()] == [
+        "the HTML body is mostly images (2 word(s) of text); spam filters score image-only mail higher, and readers "
+        "who block images see nothing",
+        "1 <img> tag(s) have no alt attribute, so screen readers read out the file name; describe each image in alt, "
+        'or use alt="" for decorative images',
+        "the <html> tag has no lang attribute, so screen readers may use the wrong language; add one, such as <html "
+        'lang="en">',
+        "1 <table> tag(s) have no role and the HTML has no <th>, so they look like layout tables; add "
+        'role="presentation" so screen readers do not announce rows and columns',
+    ]
+    good = Template(
+        subject="s",
+        html='<html lang="en"><body><table role="presentation"><tr><td><img src="logo.png" alt=""></td></tr></table>'
+        "<p>Hi {first_name}, the spring results are ready to read.</p><table><tr><th>Group</th></tr></table>"
+        "</body></html>",
+    )
+    assert good.lint() == []
+    assert Template(subject="s", text="Hi", html="<p>Hi there, a short fragment</p>").lint() == []
+
+
+def test_lint_placeholder_sets_differ():
+    t = Template(
+        subject="News for {org}",
+        text="Hi {first_name}, see {link}",
+        html="<h1>{org}</h1><p>Hi {first_name}, your code is {code} and {pin}</p>",
+        name="news",
+    )
+    assert [str(i) for i in t.lint()] == [
+        "warning: template 'news': the text and HTML bodies use different placeholders: only the HTML has {code}, "
+        "{pin}; only the text has {link}; readers whose client shows the other version do not see these values"
+    ]
+
+
+def test_lint_header_like_first_line():
+    t = Template(subject="s", text="\nX-Campaign: spring\n\nHello", html="\n  Reply-To: x@example.org<p>Hi</p>")
+    assert [i.message.split(", which")[0] for i in t.lint()] == [
+        "the text body starts with 'X-Campaign: spring'",
+        "the HTML body starts with 'Reply-To: x@example.org<p>Hi</p>'",
+    ]
+    assert Template(subject="s", text="Note: the lab is closed\n").lint() == []

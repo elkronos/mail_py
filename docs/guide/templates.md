@@ -171,6 +171,38 @@ or JSON, are never flagged. To send brace text that does match a column as
 written, pass `allow_literal_braces=True` (`--allow-literal-braces`), which
 turns the check off.
 
+## Checks before sending
+
+Validation reports these before anything is sent. Errors stop the run;
+warnings are shown and the run goes on.
+
+| Check | Severity |
+| --- | --- |
+| A body that is empty, or whose HTML shows no text or images (when the template is created) | error |
+| A message whose body is empty once its placeholders are filled in (that row) | error |
+| Brace text that matches a column but is not a placeholder, such as `{ first_name }` (see [coming from other tools](#coming-from-other-tools)) | error |
+| `{{first_name}}` for a column `first_name`, and Jinja `{% ... %}` | warning |
+| A placeholder inside a link whose value has `+`, `&`, `#`, `?`, `%`, quotes or spaces, without `!url` (see [Links](#links)) | warning |
+| HTML that is mostly images (fewer than 5 words of text) | warning |
+| `<img>` without `alt`, `<html>` without `lang`, a layout `<table>` without `role="presentation"` | warning |
+| Text and HTML bodies that use different placeholders (those in the subject excepted) | warning |
+| A body whose first line looks like a header, such as `Cc: ...` | warning |
+| An HTML part over 90 KB, which Gmail clips (see [deliverability](deliverability.md#message-size-and-clipping)) | warning |
+
+A text body that is blank next to an HTML body is treated as missing, so the
+plain-text part is generated from the HTML instead of being sent empty.
+`allow_literal_braces=True` (`--allow-literal-braces`) turns off the brace
+checks. In code, `Template.lint(records)` returns the template-level checks as
+a list of `Issue` objects without sending anything:
+
+```python
+from email_merge_tool import load_recipients, load_template
+
+template = load_template("newsletter.txt", html_path="newsletter.html")
+for issue in template.lint(load_recipients("subscribers.csv")):
+    print(issue)
+```
+
 ## Safety rules applied at render time
 
 - **HTML bodies:** every substituted value is HTML-escaped (`<`, `>`, `&`,

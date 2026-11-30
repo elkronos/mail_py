@@ -55,9 +55,22 @@ validation for its row.
    and check the spam folder before the real run. A dry run with
    `--output-dir` shows the exact bytes that will be sent.
 
+## Message size and clipping
+
+Gmail shows about the first 102 KB of a message's HTML and hides the rest
+behind a "View entire message" link, so a footer unsubscribe link in a long
+newsletter may never be seen. Validation warns, once for the run, when any
+HTML part is over 90 KB, and the CLI preview prints each message's HTML size.
+Inline styles repeated on every element and pasted word-processor markup are
+the usual causes.
+
 ## Accessibility checklist for HTML mail
 
+Validation warns about the first three of these (see
+[checks before sending](templates.md#checks-before-sending)).
+
 - Set `<html lang="...">`, and use real headings and text, not text inside images.
-- Give every image an `alt`, and keep link text meaningful ("Read the report", not "click here").
+- Give every image an `alt` (`alt=""` for decorative ones), and keep link text meaningful ("Read the report", not "click here").
+- Mark layout tables with `role="presentation"`, so screen readers do not announce their rows and columns.
 - Keep good contrast, and remember many clients strip `<style>` blocks, so critical styling should be inline.
 - Always provide the plain-text version (automatic if you omit it, better if you write it).

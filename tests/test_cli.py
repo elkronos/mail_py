@@ -271,3 +271,12 @@ def test_allow_literal_braces_flag(files, capsys):
     assert "did you mean {first_name}?" in capsys.readouterr().err
     assert main([*args, "--allow-literal-braces"]) == 0
     assert "Dear { first_name }" in capsys.readouterr().out
+
+
+def test_preview_shows_the_html_part_size(files, capsys):
+    (files / "invite.html").write_text(
+        "<p>Dear {first_name}, welcome.</p>" + "<p>more text</p>" * 100, encoding="utf-8"
+    )
+    args = ["-t", str(files / "invite.txt"), "--html", str(files / "invite.html"), "-d", str(files / "people.csv")]
+    assert main([*args, "--from", "t@example.org"]) == 0
+    assert "(HTML part: 1.6 KB)" in capsys.readouterr().out

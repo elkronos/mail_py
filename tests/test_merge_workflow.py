@@ -108,6 +108,28 @@ def test_allow_literal_braces_sends_braces_as_written(people):
     assert report.messages[0].get_content() == "Code: { first_name } and {first_name} for Ann\n"
 
 
+def test_body_empty_after_filling_fails_its_row(people):
+    tpl = Template(subject="Hello", text="{note}", html="<p>{note}</p>")
+    rows = [dict(p, note="" if p["id"] == "2" else "See you soon") for p in people]
+    with pytest.raises(DataError) as caught:
+        mail_merge(tpl, rows, sender=SENDER)
+    assert [str(i) for i in caught.value.issues] == [
+        "error: row 2: the message body is empty once the placeholders are filled in"
+    ]
+    card = Template(subject="Hello", html='<p>{note}</p><img src="https://example.org/card.png" alt="A card">')
+    assert len(mail_merge(card, rows, sender=SENDER).messages) == 4
+
+
+def test_large_html_gets_one_warning(people):
+    tpl = Template(subject="Hello", html="<p>Hi {first_name}</p>" + "<p>" + "news " * 30_000 + "</p>")
+    report = mail_merge(tpl, people, sender=SENDER)
+    notes = [str(i) for i in report.issues if i.where == "message size"]
+    assert notes == [
+        "warning: message size: 4 message(s) have an HTML part over 90 KB (the largest, row 1, is 150 KB); Gmail "
+        "shows about the first 102 KB and hides the rest, a footer unsubscribe link included"
+    ]
+
+
 def test_validation_happens_before_any_send(people, fake_smtp):
     rows = [*people, {"email": "not-an-address", "first_name": "X", "dept": "d", "id": "9"}]
     with pytest.raises(DataError) as info:

@@ -68,6 +68,10 @@ TemplateLike = Template | str | Path
 #: Messages larger than this get a warning: many receiving servers refuse them.
 LARGE_MESSAGE = 10_000_000
 
+#: HTML parts larger than this (in bytes, before encoding) get a warning: Gmail
+#: shows about the first 102 KB of the HTML and hides the rest.
+LARGE_HTML = 90_000
+
 
 @dataclass
 class Result:
@@ -460,6 +464,7 @@ def mail_merge(
 
     built: list[tuple[str, str, EmailMessage, int, str | None]] = []  # To, variant, message, size, envelope
     large: list[tuple[int, int]] = []  # (row, size) of messages over LARGE_MESSAGE
+    large_html: list[tuple[int, int]] = []  # (row, size) of HTML parts over LARGE_HTML
     row_warnings: list[Issue] = []
     for row, (record, variant) in enumerate(zip(records, variants, strict=True), start=1):
         try:
@@ -506,6 +511,8 @@ def mail_merge(
                 raise TemplateError(_too_large(size, max_message_size, files))
             if size > LARGE_MESSAGE:
                 large.append((row, size))
+            if rendered.html is not None and len(rendered.html.encode("utf-8")) > LARGE_HTML:
+                large_html.append((row, len(rendered.html.encode("utf-8"))))
         except MessageError as exc:
             errors.append(Issue(row, "error", f"the message cannot be written: {exc}"))
             continue
@@ -520,6 +527,14 @@ def mail_merge(
         note = (
             f"{len(large)} message(s) are over {_mb(LARGE_MESSAGE)} (the largest, row {row}, is {_mb(size)}); "
             "many receiving servers refuse messages that size, so consider linking to large files"
+        )
+        row_warnings.insert(0, Issue(None, "warning", note, where="message size"))
+    if large_html:
+        row, size = max(large_html, key=lambda item: item[1])
+        note = (
+            f"{len(large_html)} message(s) have an HTML part over {LARGE_HTML // 1000} KB (the largest, row {row}, "
+            f"is {size / 1000:.0f} KB); Gmail shows about the first 102 KB and hides the rest, a footer "
+            "unsubscribe link included"
         )
         row_warnings.insert(0, Issue(None, "warning", note, where="message size"))
     for issue in row_warnings:

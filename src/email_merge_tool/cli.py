@@ -336,6 +336,9 @@ def _show_preview(report: MergeReport, count: int) -> None:
         print()
         body = message.get_body(("plain",))
         print(body.get_content() if body is not None else "")
+        html = message.get_body(("html",))
+        if html is not None:
+            print(f"(HTML part: {len(html.get_content().encode('utf-8')) / 1000:.1f} KB)")
     if report.assignments:
         counts: dict[str, int] = {}
         for a in report.assignments:
