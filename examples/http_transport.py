@@ -6,11 +6,14 @@ What matters is how each outcome maps to the transport contract:
 
 * 2xx: delivered, so ``send`` returns None.
 * 401 or 403: the key is wrong, so nothing else can be sent: FatalSendError.
-* 429, or 5xx and connection errors before the request went out: retried with
-  backoff; a 429 that persists stops the run (AccountRefusedError).
+* 429 or 503 (the API turned the request away before handling it) and
+  connection errors before the request went out: retried with backoff; a 429
+  that persists stops the run (AccountRefusedError), and so does a 503
+  (FatalSendError).
 * Other 4xx: this message was refused: PermanentSendError.
-* The request went out but the answer did not come back: UncertainSendError,
-  so the message is never sent twice.
+* Other 5xx, such as a 504 from a gateway, can come after the API accepted the
+  message, and so can a lost answer: UncertainSendError, so the message is
+  never sent twice.
 
 Use it like SMTPTransport::
 
@@ -56,7 +59,12 @@ class HTTPTransport:
                 reply = exc.read().decode("utf-8", "replace")
                 if exc.code in (401, 403):
                     raise FatalSendError(f"the API refused the key ({exc.code} {reply})") from exc
-                if exc.code != 429 and exc.code < 500:
+                if exc.code >= 500 and exc.code != 503:  # it may have accepted the message before failing
+                    raise UncertainSendError(
+                        f"the API answered {exc.code} after receiving the message; "
+                        "it may have sent it, so it was not sent again"
+                    ) from exc
+                if exc.code not in (429, 503):
                     raise PermanentSendError(f"the API refused the message ({exc.code} {reply})") from exc
                 error = f"{exc.code} {reply}"
             except urllib.error.URLError as exc:  # the request did not go out, so trying again is safe

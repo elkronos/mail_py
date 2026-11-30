@@ -43,6 +43,7 @@ class API:
     def __init__(self):
         self.replies = {}
         self.received = []  # (Authorization header, message bytes)
+        self.posted = []  # the To address of every request, whatever the answer
         api = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -50,6 +51,7 @@ class API:
                 body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
                 raw = base64.b64decode(body["raw"])
                 to = message_from_bytes(raw, policy=policy.default)["To"]
+                api.posted.append(str(to))
                 script = api.replies.get(str(to), [])
                 reply = script.pop(0) if script else (202, '{"id": "queued"}')
                 if reply == "drop":
@@ -133,6 +135,34 @@ def test_throttling_that_persists_stops_the_run(api, people, sleeps, tmp_path):
     assert info.value.report.summary() == "sent: 1, failed: 1"
     assert sleeps == [2.0, 4.0, 8.0]
     assert sent_addresses(tmp_path / "l") == {"ann@example.org"}
+
+
+def test_gateway_timeout_is_uncertain(api, people, sleeps, tmp_path):
+    # The API took the messages and then failed, so posting them again would send them twice.
+    api.replies = {"bo@example.org": [(504, "gateway timeout")], "cy@example.org": [(500, "internal error")]}
+    log = tmp_path / "log.jsonl"
+    report = mail_merge(TPL, people, sender=SENDER, dry_run=False, transport=transport(api), log_path=log)
+    assert [r.status for r in report.results] == ["sent", "uncertain", "uncertain", "sent"]
+    assert report.results[1].detail == (
+        "the API answered 504 after receiving the message; it may have sent it, so it was not sent again"
+    )
+    assert api.posted == ["ann@example.org", "bo@example.org", "cy@example.org", "di@example.org"]
+    assert sleeps == []
+
+    again = mail_merge(TPL, people, sender=SENDER, dry_run=False, transport=transport(api), log_path=log, resume=True)
+    assert [r.status for r in again.results] == ["skipped"] * 4
+    assert len(api.posted) == 4
+
+
+def test_service_unavailable_is_retried(api, people, sleeps, tmp_path):
+    api.replies = {"ann@example.org": [(503, "busy")], "bo@example.org": [(503, "busy")] * 4}
+    log = tmp_path / "log.jsonl"
+    with pytest.raises(FatalSendError, match="the API failed 4 times; the last error: 503 busy") as info:
+        mail_merge(TPL, people, sender=SENDER, dry_run=False, transport=transport(api), log_path=log)
+    assert info.value.report.summary() == "sent: 1, failed: 1"
+    assert api.posted == ["ann@example.org"] * 2 + ["bo@example.org"] * 4
+    assert sleeps == [2.0, 2.0, 4.0, 8.0]
+    assert sent_addresses(log) == {"ann@example.org"}
 
 
 def test_an_unreachable_api_is_retried_then_stops(people, sleeps):

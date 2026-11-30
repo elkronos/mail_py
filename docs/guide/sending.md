@@ -257,9 +257,12 @@ address. A transport may also set `size_limit` (bytes) in `open()`, and the
 run stops before its first send if a message is larger.
 
 This transport posts each message to an HTTP API (the endpoint and fields are
-placeholders) and maps each outcome to the table above. It is in the
-repository as `examples/http_transport.py`, and the test suite runs it against
-a local server.
+placeholders) and maps each outcome to the table above. It retries connection
+errors and the answers 429 and 503, which mean the API turned the request away
+before handling it. Any other 5xx can come after the API accepted the message,
+so it raises `UncertainSendError` and the message is not posted again. It is
+in the repository as `examples/http_transport.py`, and the test suite runs it
+against a local server.
 
 ```python
 --8<-- "examples/http_transport.py"
