@@ -167,7 +167,8 @@ files. Paths in that column are separated by `;` and may contain placeholders.
   backslashes and slashes replaced by `_`. An ASCII name is written as one
   plain `filename="..."` parameter at any length. Other names are written as
   RFC 2231 `filename*=utf-8''...`, with an RFC 2047 `name=` on the
-  Content-Type for older clients.
+  Content-Type for older clients. A name too long for one line is split into
+  RFC 2231 pieces (`filename*0*=`, `filename*1*=`).
 - **Duplicate names:** two attachments with the same name (ignoring case) in
   one message produce a warning, since mail clients then rename one of them or
   save one over the other.

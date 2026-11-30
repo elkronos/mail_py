@@ -192,7 +192,10 @@ def _attach(msg: EmailMessage, data: bytes, name: str) -> None:
     pieces (``filename*0*=``), which older clients show as "part1". An ASCII
     name is written as a plain quoted ``filename=`` and ``name=``. Any other
     name is a single ``filename*=utf-8''...`` (RFC 2231) plus an RFC 2047
-    ``name=`` on the Content-Type, which is what Thunderbird sends.
+    ``name=`` on the Content-Type, which is what Thunderbird sends. A name too
+    long for one 76-character line is written in RFC 2231 pieces of whole
+    characters (``filename*0*=``, ``filename*1*=``), and its ``name=`` is folded
+    between encoded words.
     """
     ctype = attachment_type(name)
     maintype, subtype = ctype.split("/", 1)
@@ -208,21 +211,48 @@ def _attach(msg: EmailMessage, data: bytes, name: str) -> None:
             params.append('charset="utf-8";')
     if name.isascii() and name.isprintable() and "=?" not in name:
         params.append(f'name="{name}"')
-        filename = f'filename="{name}"'
+        filenames = [f'filename="{name}"']
     else:
+        # 42 bytes are 56 base64 characters, so even ' name="=?utf-8?b?...?="'
+        # fits a 76-character line. Each word is a token, folded inside the
+        # quotes; decoders drop the whitespace between encoded words.
         words = []
         encoded = name.encode("utf-8")
         position = 0
         while position < len(encoded):
-            end = min(position + 45, len(encoded))
+            end = min(position + 42, len(encoded))
             while end < len(encoded) and encoded[end] & 0xC0 == 0x80:  # not inside a character
                 end -= 1
             words.append(f"=?utf-8?b?{base64.b64encode(encoded[position:end]).decode('ascii')}?=")
             position = end
-        params.append(f'name="{" ".join(words)}"')
-        filename = "filename*=utf-8''" + urllib.parse.quote(name, safe=_ATTR_CHARS)
+        words[0] = 'name="' + words[0]
+        words[-1] += '"'
+        params.extend(words)
+        filenames = _rfc2231_filename(name)
     part.replace_header("Content-Type", _verbatim_header("Content-Type", params))
-    part.replace_header("Content-Disposition", _verbatim_header("Content-Disposition", ["attachment;", filename]))
+    part.replace_header("Content-Disposition", _verbatim_header("Content-Disposition", ["attachment;", *filenames]))
+
+
+def _rfc2231_filename(name: str) -> list[str]:
+    """The ``filename*`` parameter for a non-ASCII ``name``, as header tokens.
+
+    It is one ``filename*=utf-8''...`` token when that fits a 76-character
+    continuation line, and otherwise RFC 2231 pieces (``filename*0*=utf-8''...;``,
+    ``filename*1*=...``) of at most 50 characters, each holding whole characters.
+    """
+    single = "filename*=utf-8''" + urllib.parse.quote(name, safe=_ATTR_CHARS)
+    if 1 + len(single) <= _LINE_LENGTH:
+        return [single]
+    pieces = [""]
+    for char in name:
+        quoted = urllib.parse.quote(char, safe=_ATTR_CHARS)
+        if pieces[-1] and len(pieces[-1]) + len(quoted) > 50:
+            pieces.append("")
+        pieces[-1] += quoted
+    tokens = [f"filename*{i}*={piece};" for i, piece in enumerate(pieces)]
+    tokens[0] = tokens[0].replace("*=", "*=utf-8''", 1)
+    tokens[-1] = tokens[-1].removesuffix(";")
+    return tokens
 
 
 def _encoded_subject(subject: str) -> BaseHeader:

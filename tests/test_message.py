@@ -6,6 +6,7 @@ import re
 import smtplib
 from datetime import datetime, timedelta, timezone
 from email import message_from_bytes, policy
+from email.header import decode_header, make_header
 from email.message import EmailMessage
 from email.utils import parsedate_to_datetime
 
@@ -24,7 +25,7 @@ from email_merge_tool import (
     mail_merge,
 )
 from email_merge_tool.cli import main
-from email_merge_tool.message import attachment_name, message_id, needs_smtputf8, wire_bytes
+from email_merge_tool.message import POLICY, _attach, attachment_name, message_id, needs_smtputf8, wire_bytes
 from email_merge_tool.templates import RenderedMessage
 
 SENDER = "Study Team <team@example.org>"
@@ -278,6 +279,21 @@ def test_non_ascii_attachment_name_has_both_forms(tmp_path):
     assert b"filename*=utf-8''R%C3%A9sum%C3%A9%20%E2%80%93%202026.pdf" in wire
     assert b'name="=?utf-8?b?UsOpc3Vtw6kg4oCTIDIwMjYucGRm?="' in wire
     assert part.get_filename() == name
+
+
+@pytest.mark.parametrize("length", [120, 250])
+def test_long_non_ascii_attachment_names_round_trip(length):
+    # Linux allows 255 bytes in a file name, so these names exist only on
+    # other systems; build the part directly.
+    name = "报" * length + ".pdf"
+    message = EmailMessage(policy=POLICY)
+    _attach(message, b"%PDF", name)
+    wire = wire_bytes(message)
+    (part,) = message_from_bytes(wire, policy=policy.default).iter_attachments()
+    assert part.get_filename() == name
+    assert str(make_header(decode_header(part.get_param("name")))) == name
+    assert max(len(line) for line in wire.split(b"\r\n")) <= 76
+    assert b"filename*0*=utf-8''%E6%8A%A5" in wire and b"filename*1*=" in wire
 
 
 def test_attachment_name_cannot_inject_a_header(tmp_path):
