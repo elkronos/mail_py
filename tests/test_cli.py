@@ -286,3 +286,15 @@ def test_the_preview_shows_bcc(files, capsys):
     (files / "invite.txt").write_text("Subject: Hi\nBcc: archive@example.org\n\nDear {first_name}\n", encoding="utf-8")
     assert main(["-t", str(files / "invite.txt"), "-d", str(files / "people.csv"), "--from", "t@example.org"]) == 0
     assert "Bcc: archive@example.org" in capsys.readouterr().out
+
+
+def test_nothing_to_send_stops_before_the_prompt(files, fake_smtp, capsys, monkeypatch):
+    log = str(files / "sent.jsonl")
+    assert main(_send_args(files, "--log", log)) == 0
+    capsys.readouterr()
+    monkeypatch.setattr("builtins.input", lambda prompt: pytest.fail("asked to confirm"))
+    monkeypatch.setattr("getpass.getpass", lambda prompt: pytest.fail("asked for a password"))
+    send = [a for a in _send_args(files, "--log", log, "--resume") if a != "--yes"]
+    assert main(send) == 0
+    assert "Nothing to send: skipped: 2 (already in the send log: 2)." in capsys.readouterr().out
+    assert len(fake_smtp.instances) == 1  # never connected again

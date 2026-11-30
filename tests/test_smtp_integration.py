@@ -834,7 +834,7 @@ def test_killed_run_is_uncertain_on_resume(server, tmp_path):
     out, err = resumed.communicate(timeout=30)
     assert resumed.returncode == 0, err
     assert [d.rcpt_tos for d in server.delivered] == [["ann@example.org"], ["bo@example.org"]]  # ann once
-    assert [(r["to"], r["status"]) for r in read_log(log) if r["status"] != "skipped"] == [
+    assert [(r["to"], r["status"]) for r in read_log(log)] == [
         ("ann@example.org", "uncertain"),
         ("bo@example.org", "sent"),
     ]
@@ -852,3 +852,13 @@ def test_the_log_says_who_took_a_message_whose_to_was_refused(server, people, sl
         ("bo@example.org", "sent", ["bo@example.org", "advisor@example.org"]),
     ]
     assert records[0]["cc"] == ["advisor@example.org"] and records[0]["bcc"] == []
+
+
+def test_a_retried_row_warns_that_its_cc_gets_the_message_again(server, people, sleeps, tmp_path):
+    server.rcpt["ann@example.org"] = ["550 5.7.1 Recipient rejected by policy"]
+    send(server, people[:2], template=ADVISED, tmp_path=tmp_path)
+    preview = mail_merge(ADVISED, people[:2], sender=SENDER, log_path=tmp_path / "log.jsonl", resume=True)
+    assert [r.status for r in preview.results] == ["dry_run", "skipped"]
+    assert [i.message for i in preview.issues if "again" in i.message] == [
+        "advisor@example.org (Cc of row 1) already received this message and will get it again"
+    ]

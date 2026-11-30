@@ -2,9 +2,9 @@
 
 ## The send log
 
-With `log_path=` (`--log`), every recipient considered in a real send gets one
-JSON line: `timestamp`, `to`, `status` (`sent`, `failed`, `bounced`,
-`uncertain` or `skipped`), `variant`, `message_id`, `detail`, `smtp_code`,
+With `log_path=` (`--log`), every message a real send tries gets one JSON
+line: `timestamp`, `to`, `status` (`sent`, `failed`, `bounced` or
+`uncertain`), `variant`, `message_id`, `detail`, `smtp_code`,
 `enhanced_status`, `seed`, `run_id`, `cc` and `bcc`. `smtp_code` and
 `enhanced_status` hold the server's reply behind a failure or bounce, such as
 `550` and `"5.1.1"`, and are `null` otherwise. `cc` and `bcc` list the
@@ -20,7 +20,10 @@ the server, and the options (`seed`, `strata`, `weights`, `limit`, `resume`
 and the like); never a password or the command line. `run_end` counts the
 results by status and the skipped rows by reason, and says what stopped the
 run, if anything. On resume, the preview warns when a template differs from
-the one the last run used. Lines are flushed and `fsync`-ed as they are written, so
+the one the last run used. Skipped rows get no line of their own; `run_end` counts
+them. When a resume finds nothing left to send, it doesn't connect to the
+server or write to the log, and the command line says `Nothing to send` with
+the reasons, before asking for a password. Lines are flushed and `fsync`-ed as they are written, so
 the log survives a crash or power loss. Dry runs don't write to the log.
 
 Before each message goes out, the log gets a `sending` line (`"type":
@@ -114,8 +117,8 @@ email-merge ... --send --log big.jsonl --limit 450            # day 1
 email-merge ... --send --log big.jsonl --limit 450 --resume   # each later day
 ```
 
-This sends at most 450 messages a run, and the rest are logged as `skipped`
-(`limit reached`). Messages logged `uncertain` count toward the limit.
+This sends at most 450 messages a run, and the rest are skipped (`limit
+reached`). Messages logged `uncertain` count toward the limit.
 
 If the provider's own daily limit runs out first, its refusal (such as
 Gmail's `550 5.4.5 Daily user sending limit exceeded`) stops the run at once.

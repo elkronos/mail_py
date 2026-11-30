@@ -18,6 +18,7 @@ from email.errors import MessageError
 from email.message import EmailMessage
 from email.utils import getaddresses
 from pathlib import Path
+from typing import NamedTuple
 
 from .data import (
     DataError,
@@ -470,7 +471,7 @@ def mail_merge(
     else:
         variants = [next(iter(tpls))] * len(records)
 
-    built: list[tuple[str, str, EmailMessage, int, str | None]] = []  # To, variant, message, size, envelope
+    rows: list[_Planned] = []
     large: list[tuple[int, int]] = []  # (row, size) of messages over LARGE_MESSAGE
     large_html: list[tuple[int, int]] = []  # (row, size) of HTML parts over LARGE_HTML
     row_warnings: list[Issue] = []
@@ -527,7 +528,22 @@ def mail_merge(
         except (TemplateError, ValueError, OSError) as exc:
             errors.append(Issue(row, "error", str(exc)))
             continue
-        built.append((rendered.to, variant, message, size, envelope))
+        rows.append(
+            _Planned(
+                row,
+                record,
+                rendered.to,
+                normalize_address(rendered.to),
+                variant,
+                None,
+                message,
+                size,
+                envelope,
+                None,
+                _header_addresses(message, "Cc"),
+                _header_addresses(message, "Bcc"),
+            )
+        )
     if errors:
         raise DataError(_describe(errors), errors)
     if large:
@@ -550,8 +566,13 @@ def mail_merge(
     report.issues += row_warnings
 
     if not resume:
-        already = set()
-        bounced = set()
+        already, orphaned, bounced = set(), set(), set()
+    planned = _plan(rows, skip=skip, already=already, orphaned=orphaned, bounced=bounced)
+    if resume and log_path is not None:
+        again = _repeat_issue(planned, state.accepted_before)
+        if again is not None:
+            logger.warning("%s", again)
+            report.issues.append(again)
 
     log: SendLog | None = None
     if log_path is not None and not dry_run:
@@ -570,16 +591,25 @@ def mail_merge(
             issue = _reuse_issue(Path(log_path), current)
             raise DataError(_describe([issue]), [issue])
         if resume:
-            already = current
+            already, orphaned = current, state.orphaned
             bounced = set() if retry_bounced else state.bounced
-        orphaned = state.orphaned
+            planned = _plan(rows, skip=skip, already=already, orphaned=orphaned, bounced=bounced)
+
+    attempts = [p for p in planned if p.reason is None]
+    now = attempts if limit is None else attempts[:limit]  # the rest is left for a later run
+    if not dry_run and not now:  # nothing to send: no connection, and nothing written to the log
+        if log is not None:
+            log.close()
+        for p in planned:
+            result = Result(p.to, "skipped", _label(p, tpls), detail=p.reason or "limit reached")
+            report.results.append(result)
+            if progress is not None:
+                progress(result)
+        return report
 
     active: Transport = DryRunTransport(output_dir)
     if transport is not None and (previewer or not dry_run):
         active = transport
-    done = skip | already | bounced
-    waiting = [(row, b[3]) for row, b in enumerate(built, 1) if normalize_address(b[0]) not in done]
-    now = waiting if limit is None else waiting[:limit]  # the rest is left for a later run
     run_id: str | None = None
     if log is not None:
         run_id = secrets.token_hex(8)
@@ -622,28 +652,19 @@ def mail_merge(
     stopped: str | None = None  # what ended the run early, for its run_end record
     try:
         _open(active)
-        _check_size_limit(active, now)
-        later = _size_issue(active, waiting[len(now) :])
+        _check_size_limit(active, [(p.row, p.size) for p in now])
+        later = _size_issue(active, [(p.row, p.size) for p in attempts[len(now) :]])
         if later is not None:
             logger.warning("%s", later)
             report.issues.append(later)
-        for to, variant, message, _size, envelope in built:
-            key = normalize_address(to)
-            variant_label = variant if len(tpls) > 1 else None
+        for planned_row in planned:
+            to, envelope = planned_row.to, planned_row.envelope
+            message = _message_of(planned_row)
+            variant_label = _label(planned_row, tpls)
             stop: FatalSendError | None = None
-            row_fields = {
-                "run_id": run_id,
-                "cc": _header_addresses(message, "Cc"),
-                "bcc": _header_addresses(message, "Bcc"),
-            }
-            if key in skip or key in already or key in bounced:
-                if key in skip:
-                    reason = "excluded"
-                elif key in already:
-                    reason = ORPHANED if key in orphaned else "already in the send log"
-                else:
-                    reason = "bounced in an earlier run (retry_bounced or --retry-bounced sends to it again)"
-                result = Result(to, "skipped", variant_label, detail=reason)
+            row_fields = {"run_id": run_id, "cc": planned_row.cc, "bcc": planned_row.bcc}
+            if planned_row.reason is not None:  # skipped rows are counted in run_end, not logged one by one
+                result = Result(to, "skipped", variant_label, detail=planned_row.reason)
             elif limit is not None and delivered >= limit:
                 result = Result(to, "skipped", variant_label, detail="limit reached")
             else:
@@ -707,8 +728,6 @@ def mail_merge(
                     raise stop
                 continue
             report.results.append(result)
-            if log is not None:
-                _write(log, result, seed, **row_fields)
             if progress is not None:
                 progress(result)
         finished = True
@@ -1086,6 +1105,80 @@ def _envelope_sender(value: str) -> str:
 
 #: The skip detail of a row whose 'sending' record has no outcome in the log.
 ORPHANED = "may have been sent when an earlier run stopped (no outcome was logged)"
+ALREADY = "already in the send log"
+BOUNCED = "bounced in an earlier run (retry_bounced or --retry-bounced sends to it again)"
+
+
+class _Planned(NamedTuple):
+    """One data row, its message, and whether this run sends it."""
+
+    row: int  # 1-based data row
+    record: Mapping[str, str]
+    to: str
+    key: str  # normalized To address
+    variant: str  # template name
+    reason: str | None  # skip detail, or None to send
+    message: EmailMessage | None
+    size: int  # bytes as sent
+    envelope: str | None  # envelope sender, when envelope_from is set
+    row_key: str | None
+    cc: list[str]
+    bcc: list[str]
+
+
+def _plan(
+    rows: Sequence[_Planned],
+    *,
+    skip: Collection[str],
+    already: Collection[str],
+    orphaned: Collection[str],
+    bounced: Collection[str],
+) -> list[_Planned]:
+    """``rows`` with each one's skip detail filled in (``reason``), None for a row to send.
+
+    The first that applies wins: excluded, already in the send log, a
+    'sending' record without an outcome (:data:`ORPHANED`), bounced.
+    """
+    planned = []
+    for p in rows:
+        reason = None
+        if p.key in skip:
+            reason = "excluded"
+        elif p.key in already:
+            reason = ORPHANED if p.key in orphaned else ALREADY
+        elif p.key in bounced:
+            reason = BOUNCED
+        planned.append(p._replace(reason=reason))
+    return planned
+
+
+def _message_of(p: _Planned) -> EmailMessage:
+    if p.message is None:  # pragma: no cover - every planned row has its message built
+        raise AssertionError(f"row {p.row} has no message")
+    return p.message
+
+
+def _label(p: _Planned, tpls: Mapping[str, Template]) -> str | None:
+    """The variant shown in results and the log: the template name when there are several."""
+    return p.variant if len(tpls) > 1 else None
+
+
+def _repeat_issue(planned: Sequence[_Planned], accepted_before: Mapping[str, list[str]]) -> Issue | None:
+    """A warning naming the Cc and Bcc recipients that a retried row sends the message to a second time."""
+    notes = []
+    for p in planned:
+        took = {normalize_address(a) for a in accepted_before.get(p.key, [])} if p.reason is None else set()
+        for kind, addresses in (("Cc", p.cc), ("Bcc", p.bcc)):
+            notes += [
+                f"{address} ({kind} of row {p.row}) already received this message and will get it again"
+                for address in addresses
+                if normalize_address(address) in took
+            ]
+    if not notes:
+        return None
+    more = f"; ... and {len(notes) - 10} more" if len(notes) > 10 else ""
+    return Issue(None, "warning", "; ".join(notes[:10]) + more, where="send log")
+
 
 #: Fields an orphan's ``uncertain`` record copies from its ``sending`` record.
 _SENDING_FIELDS = ("to", "variant", "message_id", "run_id", "cc", "bcc", "row_key")

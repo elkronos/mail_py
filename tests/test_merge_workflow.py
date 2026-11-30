@@ -1127,6 +1127,29 @@ def test_a_sending_record_without_an_outcome_is_uncertain(people, fake_smtp, tmp
         "may have been sent when an earlier run stopped (no outcome was logged)",
     )
     mail_merge(TPL, people, sender=SENDER, dry_run=False, transport=gmail(), log_path=log, resume=True)
-    closed = [r for r in read_log(log) if r["to"] == "ann@example.org" and r["status"] != "skipped"]
+    closed = [r for r in read_log(log) if r["to"] == "ann@example.org"]
     assert [(r["status"], r["message_id"]) for r in closed] == [("uncertain", "<x@example.org>")]
     assert "ann@example.org" not in [m["To"] for c in fake_smtp.instances for m in c.sent]
+
+
+def test_a_resume_with_nothing_left_opens_no_connection_and_writes_nothing(people, fake_smtp, tmp_path):
+    log = tmp_path / "log.jsonl"
+    mail_merge(TPL, people, sender=SENDER, dry_run=False, transport=gmail(), log_path=log)
+    before = log.read_bytes()
+    seen = []
+    report = mail_merge(
+        TPL, people, sender=SENDER, dry_run=False, transport=gmail(), log_path=log, resume=True, progress=seen.append
+    )
+    assert [(r.status, r.detail) for r in report.results] == [("skipped", "already in the send log")] * 4
+    assert len(seen) == 4 and len(fake_smtp.instances) == 1  # only the first run connected
+    assert log.read_bytes() == before
+
+
+def test_skipped_rows_are_counted_in_run_end_not_logged(people, fake_smtp, tmp_path):
+    log = tmp_path / "log.jsonl"
+    mail_merge(TPL, people, sender=SENDER, dry_run=False, transport=gmail(), log_path=log, limit=2)
+    mail_merge(TPL, people, sender=SENDER, dry_run=False, transport=gmail(), log_path=log, resume=True)
+    assert [r["status"] for r in read_log(log)] == ["sent"] * 4  # no 'skipped' lines
+    first_end, second_end = [r for r in read_log(log, all_records=True) if r.get("type") == "run_end"]
+    assert first_end["skipped"] == {"limit reached": 2}
+    assert second_end["skipped"] == {"already in the send log": 2} and second_end["counts"] == {"sent": 2, "skipped": 2}

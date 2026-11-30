@@ -423,6 +423,9 @@ class _LogState:
     ignored: int = 0
     #: (line number, address) of damaged lines read as ``uncertain``.
     damaged: list[tuple[int, str]] = field(default_factory=list)
+    #: Address -> the ``accepted`` list of its latest ``failed`` or
+    #: ``bounced`` record: the Cc and Bcc recipients who got that message.
+    accepted_before: dict[str, list[str]] = field(default_factory=dict)
 
 
 def _scan(path: str | Path) -> _LogState:
@@ -472,6 +475,10 @@ def _count(state: _LogState, record: dict[str, Any], *, orphan: bool = False) ->
             state.bounced |= _logged_keys(str(to))
         else:
             state.stale_bounces += 1
+    if status in ("failed", *BOUNCED_STATUSES):
+        accepted = record.get("accepted")
+        for key in _logged_keys(str(to)):
+            state.accepted_before[key] = [str(a) for a in accepted] if isinstance(accepted, list) else []
 
 
 def _timestamp(value: object) -> datetime | None:

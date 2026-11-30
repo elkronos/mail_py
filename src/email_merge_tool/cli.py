@@ -257,6 +257,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                 print(f"Messages saved as .eml files in {args.output_dir}")
             return 0
         to_send = preview.count("dry_run")
+        if not to_send:
+            print(f"\nNothing to send: {preview.summary()}{_skip_reasons(preview)}.")
+            return 0
         if not args.yes and input(f"\nSend {to_send} message(s)? Type 'yes' to continue: ").strip() != "yes":
             print("Aborted; nothing was sent.")
             return 1
@@ -307,6 +310,15 @@ def main(argv: Sequence[str] | None = None) -> int:
     except KeyboardInterrupt:
         print(f"\nInterrupted. {_resume_advice(args)}", file=sys.stderr)
         return 130
+
+
+def _skip_reasons(report: MergeReport) -> str:
+    """`` (already in the send log: 2, limit reached: 1)``: how many rows were skipped for each reason."""
+    reasons: dict[str, int] = {}
+    for result in report.results:
+        if result.status == "skipped":
+            reasons[result.detail] = reasons.get(result.detail, 0) + 1
+    return f" ({', '.join(f'{detail}: {n}' for detail, n in reasons.items())})" if reasons else ""
 
 
 def _resume_advice(args: argparse.Namespace) -> str:
