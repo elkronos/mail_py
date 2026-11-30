@@ -37,6 +37,7 @@ from .templates import (  # noqa: E402
     header_name,
     html_to_text,
     load_template,
+    parse_template,
 )
 from .transport import (  # noqa: E402
     PRESETS,
@@ -63,6 +64,7 @@ __all__ = [
     "RenderedMessage",
     "TemplateError",
     "load_template",
+    "parse_template",
     "fill",
     "html_to_text",
     "header_name",

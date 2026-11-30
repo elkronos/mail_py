@@ -41,7 +41,7 @@ from email.header import decode_header, make_header
 from html.parser import HTMLParser
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any
+from typing import IO, Any, Literal
 
 from .data import Issue, _parse_mailbox
 from .errors import EmailMergeError
@@ -54,6 +54,7 @@ __all__ = [
     "RenderedMessage",
     "TemplateError",
     "load_template",
+    "parse_template",
     "html_to_text",
     "placeholders",
     "fill",
@@ -67,6 +68,9 @@ _PLACEHOLDER = re.compile(
     r"\{\{(?P<literal>[A-Za-z_]\w*(?:!url)?(?:\|[^{}\r\n]*)?)\}\}"
     r"|\{(?P<name>[A-Za-z_]\w*)(?P<url>!url)?(?:\|(?P<fallback>[^{}\r\n]*))?\}"
 )
+
+# File name suffixes of HTML templates; any other file is plain text.
+_HTML_SUFFIXES = frozenset({".html", ".htm", ".xhtml"})
 
 # A web link in a template body, up to the first character that ends it in
 # text or in an HTML attribute.
@@ -804,6 +808,7 @@ def load_template(
     html_path: str | Path | None = None,
     subject: str | None = None,
     name: str | None = None,
+    encoding: str = "utf-8-sig",
 ) -> Template:
     """Load a template from a file.
 
@@ -814,42 +819,140 @@ def load_template(
 
         Dear {first_name}, ...
 
-    Files ending in ``.html`` / ``.htm`` are treated as HTML bodies; anything
-    else is plain text. Pass ``html_path`` to pair a plain-text template with
-    an HTML version (headers are read from ``path``).
+    Files ending in ``.html``, ``.htm`` or ``.xhtml`` are treated as HTML
+    bodies; anything else is plain text. Pass ``html_path`` to pair a
+    plain-text template with an HTML version (headers are read from ``path``).
+    For template text held in a string, bytes or an open file, use
+    :func:`parse_template`.
 
     Args:
-        path: Template file (UTF-8).
+        path: Template file.
         html_path: Optional HTML body to send alongside the text body.
         subject: Subject to use if the file has no ``Subject:`` header. A
             header block at the top of the file is then read only if it has a
             ``Subject:`` line; otherwise the whole file is the body.
         name: Template label; defaults to the file name without extension.
+        encoding: Encoding of the files. The default, ``utf-8-sig``, reads
+            UTF-8 with or without a byte-order mark.
+
+    Raises:
+        TemplateError: a file is missing or not in ``encoding``, ``path``
+            looks like template text rather than a file name, or the
+            template is not valid.
     """
+    if isinstance(path, str) and ("\n" in path or "\r" in path):
+        raise TemplateError(
+            "load_template takes a file name, and this looks like template text; use parse_template(text)"
+        )
     path = Path(path)
-    raw = _read(path)
-    headers, body = _split_header_block(raw, str(path), subject_given=subject is not None)
+    fmt = "html" if path.suffix.lower() in _HTML_SUFFIXES else "text"
+    if html_path is not None and fmt == "html":
+        raise TemplateError("html_path was given but the main template is already HTML")
+    return _parse(
+        _read(path, encoding),
+        str(path),
+        fmt=fmt,
+        html_raw=None if html_path is None else _read(Path(html_path), encoding),
+        html_label=str(html_path),
+        subject=subject,
+        name=name or path.stem,
+    )
+
+
+def parse_template(
+    source: str | bytes | IO[str] | IO[bytes],
+    *,
+    name: str = "default",
+    html: str | bytes | IO[str] | IO[bytes] | None = None,
+    subject: str | None = None,
+    format: Literal["text", "html"] = "text",
+    encoding: str = "utf-8-sig",
+) -> Template:
+    """Build a template from template text, as :func:`load_template` does from a file.
+
+    Use it for templates kept in code, in a database or uploaded through a web
+    form. The text may start with a header block, as a template file may::
+
+        tpl = parse_template("Subject: Hello {first_name}\n\nDear {first_name},\n", name="hello")
+
+    Args:
+        source: The template text: a string, bytes, or an open file (text or
+            binary). Bytes are decoded with ``encoding``.
+        name: Template label, used in error messages, logs and experiment
+            assignments.
+        html: An HTML body to send alongside a text template, in the same
+            forms as ``source``. It may not have a header block.
+        subject: Subject to use if the text has no ``Subject:`` header (see
+            :func:`load_template`).
+        format: ``"text"`` for a plain-text body or ``"html"`` for an HTML
+            body.
+        encoding: Encoding of bytes and binary files.
+
+    Raises:
+        TemplateError: the text cannot be decoded, or the template is not
+            valid.
+    """
+    if format not in ("text", "html"):
+        raise TemplateError(f"format must be 'text' or 'html', not {format!r}")
+    label = f"template {name!r}"
+    if html is not None and format != "text":
+        raise TemplateError(f"{label}: html= pairs an HTML body with a text template, and format is {format!r}")
+    html_label = f"{label} (html=)"
+    return _parse(
+        _decode(source, encoding, label),
+        label,
+        fmt=format,
+        html_raw=None if html is None else _decode(html, encoding, html_label),
+        html_label=html_label,
+        subject=subject,
+        name=name,
+    )
+
+
+def _parse(
+    raw: str, label: str, *, fmt: str, html_raw: str | None, html_label: str, subject: str | None, name: str
+) -> Template:
+    """A template from its text: an optional header block, then the body in format ``fmt``."""
+    headers, body = _split_header_block(raw, label, subject_given=subject is not None)
     subj = headers.pop("Subject", None) or subject
     if not subj:
-        raise TemplateError(f"{path}: no subject; add a 'Subject:' line at the top or pass subject=")
-    is_html = path.suffix.lower() in {".html", ".htm"}
-    text_body, html_body = (None, body) if is_html else (body, None)
-    if html_path is not None:
-        if is_html:
-            raise TemplateError("html_path was given but the main template is already HTML")
-        html_headers, html_body = _split_header_block(_read(Path(html_path)), str(html_path))
+        raise TemplateError(f"{label}: no subject; add a 'Subject:' line at the top or pass subject=")
+    text_body, html_body = (None, body) if fmt == "html" else (body, None)
+    if html_raw is not None:
+        html_headers, html_body = _split_header_block(html_raw, html_label)
         if html_headers:
-            raise TemplateError(f"{html_path}: put headers in {path.name}, not in the HTML file")
-    return Template(subject=subj, text=text_body, html=html_body, headers=headers, name=name or path.stem)
+            raise TemplateError(f"{html_label}: put the headers in {label}, not in the HTML body")
+    return Template(subject=subj, text=text_body, html=html_body, headers=headers, name=name)
 
 
-def _read(path: Path) -> str:
+def _read(path: Path, encoding: str) -> str:
     try:
-        return path.read_text(encoding="utf-8-sig")
+        return path.read_text(encoding=encoding)
     except FileNotFoundError:
         raise TemplateError(f"template file not found: {path}") from None
     except UnicodeDecodeError as exc:
-        raise TemplateError(f"{path} is not valid UTF-8: {exc}") from None
+        raise TemplateError(
+            f"{path} is not valid {encoding} ({exc.reason} at byte {exc.start}); pass encoding="
+        ) from None
+
+
+def _decode(source: object, encoding: str, label: str) -> str:
+    """Template text from a string, bytes or an open file."""
+    if isinstance(source, Path):
+        raise TemplateError(
+            f"{label}: parse_template takes template text; use load_template({str(source)!r}) for a file"
+        )
+    data = source.read() if hasattr(source, "read") else source
+    if isinstance(data, (bytes, bytearray, memoryview)):
+        try:
+            data = bytes(data).decode(encoding)
+        except UnicodeDecodeError as exc:
+            raise TemplateError(
+                f"{label} is not valid {encoding} ({exc.reason} at byte {exc.start}); pass encoding="
+            ) from None
+    if not isinstance(data, str):
+        raise TemplateError(f"{label}: expected template text, bytes or an open file, got {type(data).__name__}")
+    return re.sub(r"\r\n?", "\n", data)  # as reading a file in text mode does; web forms send CRLF
 
 
 class _HtmlFacts(HTMLParser):

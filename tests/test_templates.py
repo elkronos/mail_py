@@ -1,12 +1,13 @@
 import copy
 import dataclasses
+import io
 import pickle
 import re
 from email import policy
 
 import pytest
 
-from email_merge_tool import Template, TemplateError, html_to_text, load_template
+from email_merge_tool import Template, TemplateError, html_to_text, load_template, mail_merge, parse_template
 from email_merge_tool.templates import fill, placeholders
 
 
@@ -547,3 +548,66 @@ def test_lint_header_like_first_line():
         "the HTML body starts with 'Reply-To: x@example.org<p>Hi</p>'",
     ]
     assert Template(subject="s", text="Note: the lab is closed\n").lint() == []
+
+
+def test_parse_template_reads_a_header_block_from_text_bytes_and_files(tmp_path):
+    text = "Subject: Hello {first_name}\nReply-To: team@example.org\n\nDear {first_name},\nsee you.\n"
+    expected = Template(
+        subject="Hello {first_name}", text="Dear {first_name},\nsee you.\n", headers={"Reply-To": "team@example.org"}
+    )
+    sources = [
+        text,
+        text.replace("\n", "\r\n"),  # a web form's textarea
+        b"\xef\xbb\xbf" + text.encode("utf-8"),
+        io.StringIO(text),
+        io.BytesIO(text.encode("utf-8")),
+    ]
+    for source in sources:
+        assert parse_template(source) == expected
+    path = tmp_path / "invite.txt"
+    path.write_text(text, encoding="utf-8")
+    with path.open("rb") as handle:
+        assert parse_template(handle, name="invite") == load_template(path)
+    assert parse_template("Dear {n}", subject="Hi", name="plain").name == "plain"
+    with pytest.raises(TemplateError, match="template 'x': no subject"):
+        parse_template("Dear {n}", name="x")
+    with pytest.raises(TemplateError, match="use load_template"):
+        parse_template(path)  # type: ignore[arg-type]
+
+
+def test_parse_template_pairs_html_and_refuses_headers_in_it():
+    t = parse_template("Subject: S\n\ntext {n}", html=b"<p>html {n}</p>", name="pair")
+    assert t.text == "text {n}" and t.html == "<p>html {n}</p>"
+    h = parse_template("Subject: S\n\n<p>html {n}</p>", format="html")
+    assert h.html == "<p>html {n}</p>" and h.text is None
+    with pytest.raises(TemplateError, match=r"template 'pair' \(html=\): put the headers in template 'pair'"):
+        parse_template("Subject: S\n\ntext", html="Subject: T\n\n<p>x</p>", name="pair")
+    with pytest.raises(TemplateError, match="html= pairs an HTML body with a text template"):
+        parse_template("Subject: S\n\n<p>x</p>", html="<p>y</p>", format="html")
+    with pytest.raises(TemplateError, match="format must be"):
+        parse_template("Subject: S\n\nx", format="rtf")  # type: ignore[arg-type]
+
+
+def test_load_template_encoding(tmp_path):
+    path = tmp_path / "brief.txt"
+    path.write_bytes("Subject: Grüße\n\nLiebe {name},\n".encode("cp1252"))
+    with pytest.raises(TemplateError, match="is not valid utf-8-sig .*pass encoding="):
+        load_template(path)
+    assert load_template(path, encoding="cp1252").subject == "Grüße"
+    with pytest.raises(TemplateError, match="is not valid utf-8 .*pass encoding="):
+        parse_template(path.read_bytes(), encoding="utf-8")
+    assert parse_template(path.read_bytes(), encoding="cp1252").text == "Liebe {name},\n"
+
+
+def test_xhtml_is_html(tmp_path):
+    path = tmp_path / "news.xhtml"
+    path.write_text("Subject: S\n\n<p>Hi {n}</p>", encoding="utf-8")
+    t = load_template(path)
+    assert t.html == "<p>Hi {n}</p>" and t.text is None
+
+
+def test_template_text_given_as_a_path_gets_a_hint():
+    with pytest.raises(TemplateError, match=r"looks like template text; use parse_template\(text\)"):
+        mail_merge("Subject: Hi {n}\n\nHello", [{"email": "a@example.org", "n": "Ann"}], sender="me@example.org")
+    with pytest.raises(TemplateError, match="parse_template"):
+        load_template("Subject: Hi\r\rHello")

@@ -16,6 +16,8 @@ Everything below can be imported from `email_merge_tool`.
 
 ::: email_merge_tool.load_template
 
+::: email_merge_tool.parse_template
+
 ::: email_merge_tool.fill
 
 ::: email_merge_tool.html_to_text

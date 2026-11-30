@@ -29,7 +29,10 @@ Dear {first_name},
   and a vertical tab or form feed inside a header value is refused.
 - `Subject` is required, either in the file or via `load_template(..., subject=...)`.
 - Files are read as UTF-8, and byte-order marks at the start are ignored.
-- Files ending in `.html` or `.htm` are HTML bodies. Everything else is plain text.
+  For a file saved in another encoding, pass
+  `load_template(..., encoding="cp1252")`.
+- Files ending in `.html`, `.htm` or `.xhtml` are HTML bodies. Everything else
+  is plain text.
 - `To` always comes from the data (the `email` column, or `--to-field`).
 - `From` in the template replaces `sender=` (`--from`), and validation warns
   when the two differ. Whichever is used must be exactly one valid address for
@@ -341,3 +344,24 @@ the text body. A `Template` cannot be changed once created: its `headers` are
 a read-only mapping, so a header cannot skip the checks made when the
 template was built. Templates are hashable, so they can be dictionary keys or
 set members, and `dataclasses.replace(t, name="b")` makes a renamed copy.
+
+## Templates from text or uploads
+
+`parse_template` reads the same format as a template file from a string,
+bytes, or an open file, such as a template kept in a database or uploaded
+through a web form:
+
+```python
+from email_merge_tool import parse_template
+
+text = "Subject: Hello {first_name}\nReply-To: team@example.org\n\nDear {first_name},\n"
+t = parse_template(text, name="hello")
+news = parse_template(b"Subject: News\n\n<p>Hi {first_name}</p>", format="html", name="news")
+pair = parse_template(text, html="<p>Dear {first_name},</p>", name="pair")
+```
+
+Bytes and binary files are decoded as UTF-8 (`encoding=` changes that), and
+Windows line endings are read as plain line breaks. `name=` labels the
+template in error messages, logs and experiments. `load_template` takes file
+names only: given text with a line break, it raises an error pointing to
+`parse_template`, and so does `mail_merge`.
