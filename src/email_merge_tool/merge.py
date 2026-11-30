@@ -5,8 +5,9 @@ from __future__ import annotations
 import dataclasses
 import inspect
 import logging
+import re
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 from email.errors import MessageError
 from email.message import EmailMessage
@@ -38,6 +39,7 @@ from .templates import (
     placeholders,
 )
 from .transport import (
+    _OTHERS,
     DryRunTransport,
     FatalSendError,
     PermanentSendError,
@@ -47,6 +49,7 @@ from .transport import (
     _bounced,
     _describe_refused,
     _enhanced_status,
+    _envelope,
     _recipient_problem,
     _text,
 )
@@ -547,9 +550,10 @@ def mail_merge(
                     time.sleep(min_interval)
                 attempted += 1
                 counts = False
+                state = _SendState()
                 try:
                     envelope = envelope if takes_envelope else None  # a dry-run previewer may not take it
-                    result, counts = _deliver(active, message, to, variant_label, dry_run, envelope)
+                    result, counts = _deliver(active, message, to, variant_label, dry_run, envelope, state)
                 except FatalSendError as exc:  # e.g. a quota or a failed reconnect: this one was not sent
                     # An unexpected exception from a transport says nothing about whether it was sent.
                     status = "uncertain" if isinstance(exc, TransportError) else "failed"
@@ -559,9 +563,10 @@ def mail_merge(
                     )
                     stop = exc
                 except BaseException:
-                    if log is not None and getattr(active, "unconfirmed", False):  # e.g. Ctrl-C awaiting the reply
-                        detail = "interrupted after the message was sent; it may have arrived"
-                        _write(log, Result(to, "uncertain", variant_label, str(message["Message-ID"]), detail), seed)
+                    outcome = _interrupted(active, state) if log is not None else None
+                    if log is not None and outcome is not None:  # e.g. Ctrl-C awaiting the reply
+                        status, detail = outcome
+                        _write(log, Result(to, status, variant_label, str(message["Message-ID"]), detail), seed)
                     raise
                 if result.status in {"sent", "dry_run", "uncertain"}:  # an uncertain one most likely went out
                     delivered += 1
@@ -783,6 +788,28 @@ def _envelope_sender(value: str) -> str:
     return address.addr_spec
 
 
+@dataclass
+class _SendState:
+    """How far :func:`_deliver` got with one message, for a row whose send was interrupted."""
+
+    called: bool = False  # transport.send was called
+    returned: bool = False  # transport.send returned
+
+
+def _interrupted(transport: Transport, state: _SendState) -> tuple[str, str] | None:
+    """The status and detail to log when an interrupt (Ctrl-C) escaped ``transport.send``, or None for no record."""
+    if not state.called or state.returned:
+        return None
+    if getattr(transport, "unconfirmed", False):
+        return "uncertain", "interrupted after the message was sent; it may have arrived"
+    transmitted = getattr(transport, "transmitted", None)
+    if transmitted is True:
+        return "uncertain", "interrupted while the message was being sent; it may have arrived"
+    if transmitted is False and getattr(transport, "accepted", None):
+        return "failed", "interrupted before the message was sent" + _OTHERS
+    return None
+
+
 def _deliver(
     transport: Transport,
     message: EmailMessage,
@@ -790,15 +817,22 @@ def _deliver(
     variant: str | None,
     dry_run: bool,
     envelope_from: str | None = None,
+    state: _SendState | None = None,
 ) -> tuple[Result, bool]:
-    """Send one message. Also says whether a failure counts toward ``max_consecutive_failures``."""
+    """Send one message. Also says whether a failure counts toward ``max_consecutive_failures``.
+
+    ``state`` records whether ``transport.send`` was called and whether it returned.
+    """
     message_id = str(message["Message-ID"])
     stamp_date(message)  # the send time, not the build time, which can be hours earlier
+    state = state if state is not None else _SendState()
     try:
+        state.called = True
         if envelope_from is not None:  # only for a transport that takes it
             returned = transport.send(message, envelope_from=envelope_from)  # type: ignore[call-arg]
         else:
             returned = transport.send(message)
+        state.returned = True
     except UncertainSendError as exc:
         logger.warning("delivery to %s is uncertain: %s", to, exc)
         code, text = _error_reply(exc)
@@ -815,7 +849,11 @@ def _deliver(
         raise TransportError(
             f"the transport raised {_exception_text(exc)}; the message may or may not have been sent"
         ) from exc
-    refused = _refusals(returned)
+    try:
+        recipients = {normalize_address(address) for address in _envelope(message)[1]}
+    except ValueError:  # several Resent- blocks; build_message never writes them
+        recipients = set()
+    refused = _refusals(returned, recipients)
     key = normalize_address(to)
     mine = {address: reply for address, reply in refused.items() if normalize_address(address) == key}
     if mine:  # a Cc or Bcc took it, but the person this row is for did not
@@ -833,23 +871,49 @@ def _counts(code: int | None, text: str) -> bool:
     return not (_recipient_problem(code, text) or _bounced(code, text))
 
 
-def _refusals(returned: object) -> dict[str, tuple[int, str]]:
-    """The refused recipients in what ``send`` returned: the ``{address: (code, reply)}`` entries.
+def _refusals(returned: object, recipients: Collection[str] = ()) -> dict[str, tuple[int | None, str]]:
+    """The refused recipients in what ``send`` returned.
 
-    Other values, such as a provider's response, and entries of another
-    shape say nothing about refusals.
+    An ``{address: (code, reply)}`` entry is a refusal. So is any entry keyed
+    by one of the message's ``recipients`` (normalized), whatever its value:
+    a ``[code, reply]`` list, a ``"550 5.1.1 ..."`` string, or anything else,
+    whose ``repr`` is kept as the reply with no code. Other values, such as a
+    provider's response, and other entries say nothing about refusals.
     """
     if not isinstance(returned, Mapping):
         return {}
-    return {
-        address: (reply[0], _text(reply[1]))
-        for address, reply in returned.items()
-        if isinstance(address, str)
-        and isinstance(reply, tuple)
-        and len(reply) == 2
-        and isinstance(reply[0], int)
-        and isinstance(reply[1], (bytes, str))
-    }
+    found: dict[str, tuple[int | None, str]] = {}
+    for address, reply in returned.items():
+        if not isinstance(address, str):
+            continue
+        if isinstance(reply, tuple) and len(reply) == 2 and isinstance(reply[0], int):
+            if isinstance(reply[1], (bytes, str)):
+                found[address] = (reply[0], _text(reply[1]))
+                continue
+        if normalize_address(address) in recipients:
+            found[address] = _refusal_reply(reply)
+    return found
+
+
+def _refusal_reply(reply: object) -> tuple[int | None, str]:
+    """The code and text of a refusal a transport returned in a shape other than ``(code, reply)``."""
+    if isinstance(reply, (list, tuple)) and len(reply) == 2:
+        code, text = reply
+        if isinstance(code, int) and not isinstance(code, bool):
+            return code, _reply_text(text)
+        if isinstance(code, str) and re.fullmatch(r"\s*[2-5]\d\d\s*", code):
+            return int(code), _reply_text(text)
+    if isinstance(reply, (bytes, str)):
+        text = _text(reply).strip()
+        match = re.match(r"([2-5]\d\d)(?:[ -]+|$)", text)
+        if match is not None:
+            return int(match.group(1)), text[match.end() :]
+        return None, text
+    return None, repr(reply)[:200]
+
+
+def _reply_text(value: object) -> str:
+    return _text(value) if isinstance(value, (bytes, str)) else repr(value)[:200]
 
 
 def _describe(errors: Sequence[Issue], shown: int = 20) -> str:

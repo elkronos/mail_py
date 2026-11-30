@@ -183,3 +183,51 @@ def test_a_dry_run_does_not_use_the_transport(api, people):
         "warning: transport: HTTPTransport is not used: this is a dry run (dry_run=True is the default), "
         "so nothing is sent; pass dry_run=False to send"
     ]
+
+
+class Returning:
+    """A transport whose send returns a scripted value per To address (a provider's JSON, decoded)."""
+
+    def __init__(self, replies):
+        self.replies = replies
+
+    def open(self):
+        pass
+
+    def send(self, message):
+        return self.replies(str(message["To"]))
+
+    def close(self):
+        pass
+
+
+def test_refusals_in_other_shapes_are_read(people):
+    cc = Template(subject="s", text="t", headers={"Cc": "lee@example.org"})
+    replies = {
+        "ann@example.org": {"ann@example.org": [550, "5.1.1 no such user"]},
+        "bo@example.org": {"BO@example.org": "550 5.1.1 no such user"},
+        "cy@example.org": {"cy@example.org": {"error": "x"}},
+        "di@example.org": {"id": "prov-123"},
+    }
+    report = mail_merge(cc, people, sender=SENDER, dry_run=False, transport=Returning(replies.get))
+    assert [(r.status, r.smtp_code, r.enhanced_status) for r in report.results] == [
+        ("bounced", 550, "5.1.1"),
+        ("bounced", 550, "5.1.1"),
+        ("failed", None, None),
+        ("sent", None, None),
+    ]
+    assert report.results[2].detail == (
+        "recipient refused: cy@example.org ({'error': 'x'}); the other recipients were sent the message"
+    )
+    assert report.results[3].detail == ""
+
+    lee = mail_merge(
+        cc,
+        people[:1],
+        sender=SENDER,
+        dry_run=False,
+        transport=Returning(lambda to: {"lee@example.org": ["452", "mailbox full"]}),
+    )
+    assert [(r.status, r.detail) for r in lee.results] == [
+        ("sent", "some recipients refused: lee@example.org (452 mailbox full)")
+    ]

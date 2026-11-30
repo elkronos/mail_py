@@ -682,3 +682,55 @@ def test_a_refused_envelope_sender_after_the_first_message(server, people, sleep
     assert [d.rcpt_tos for d in server.delivered] == [["ann@example.org"]]
     again = send(server, people, tmp_path=tmp_path, resume=True, envelope_from="bounces+{id}@example.org")
     assert [r.status for r in again.results] == ["skipped", "sent", "sent", "sent"]
+
+
+OTHERS = "; the other recipients were sent the message"
+
+
+def test_partial_delivery_then_ctrl_c_is_logged_failed_with_note(server, people, monkeypatch, tmp_path):
+    server.rcpt["ann@example.org"] = ["451 4.7.1 Greylisted, try again"]
+
+    def interrupt(seconds):
+        raise KeyboardInterrupt  # Ctrl-C during the backoff before the retry for ann
+
+    monkeypatch.setattr("time.sleep", interrupt)
+    transport = plain(server)
+    with pytest.raises(KeyboardInterrupt):
+        mail_merge(ARCHIVED, people[:2], sender=SENDER, dry_run=False, transport=transport, log_path=tmp_path / "l")
+    assert (transport.accepted, transport.transmitted) == (["archive@example.org"], False)
+    (record,) = read_log(tmp_path / "l")
+    assert (record["to"], record["status"]) == ("ann@example.org", "failed")
+    assert record["detail"] == "interrupted before the message was sent" + OTHERS
+    assert [d.rcpt_tos for d in server.delivered] == [["archive@example.org"]]
+
+
+@pytest.mark.parametrize(
+    ("stage", "reply", "status"),
+    [
+        ("data", "554 5.6.0 Message content rejected", "failed"),
+        ("mail", "550 5.4.5 Daily user sending limit exceeded.", "stopped"),
+    ],
+)
+def test_retry_after_partial_delivery_keeps_the_note(server, people, sleeps, tmp_path, stage, reply, status):
+    server.rcpt["ann@example.org"] = ["451 4.7.1 Greylisted, try again"]  # archive gets it in the first attempt
+    setattr(server, stage, [None, reply])  # the retry for ann meets the reply
+    if status == "stopped":
+        with pytest.raises(AccountRefusedError) as info:
+            send(server, people[:1], template=ARCHIVED, tmp_path=tmp_path)
+        assert str(info.value).endswith(OTHERS)
+        detail = info.value.report.results[0].detail
+    else:
+        (result,) = send(server, people[:1], template=ARCHIVED, tmp_path=tmp_path).results
+        assert (result.status, result.smtp_code, result.enhanced_status) == (status, 554, "5.6.0")
+        detail = result.detail
+    assert detail.startswith(reply[:3]) or reply in detail
+    assert detail.endswith(OTHERS)
+    assert [d.rcpt_tos for d in server.delivered] == [["archive@example.org"]]
+
+
+def test_greylisted_cc_is_not_retried(server, people, sleeps, tmp_path):
+    server.rcpt["archive@example.org"] = ["451 4.7.1 Greylisted, try again"]
+    (result,) = send(server, people[:1], template=ARCHIVED, tmp_path=tmp_path).results
+    assert result.status == "sent"
+    assert result.detail == "some recipients refused: archive@example.org (451 4.7.1 Greylisted, try again)"
+    assert sleeps == [] and [d.rcpt_tos for d in server.delivered] == [["ann@example.org"]]

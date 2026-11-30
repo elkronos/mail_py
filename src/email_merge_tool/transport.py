@@ -14,7 +14,7 @@ from email.errors import MessageError
 from email.message import EmailMessage, Message
 from email.utils import getaddresses
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Protocol, TextIO, runtime_checkable
+from typing import TYPE_CHECKING, Any, Protocol, TextIO, TypeVar, runtime_checkable
 
 from .errors import EmailMergeError
 from .message import wire_bytes
@@ -36,6 +36,8 @@ __all__ = [
 ]
 
 logger = logging.getLogger(__name__)
+
+_E = TypeVar("_E", bound=BaseException)
 
 #: Known providers: host, port, security. Password (basic) authentication must
 #: be allowed on the account; see the "Sending" docs page for provider notes.
@@ -94,7 +96,7 @@ class TransportError(FatalSendError):
 
 
 class AccountRefusedError(FatalSendError):
-    """The server refuses mail from this account, not just this one message.
+    """The server refuses every message from this account, such as after a quota runs out.
 
     Raised for a sending quota or rate limit (enhanced status 5.4.5, a reply
     that mentions a quota, rate or limit with an X.1.x, X.2.x, X.4.x or X.7.x
@@ -173,9 +175,11 @@ class Transport(Protocol):
     * Return ``None`` (or an empty mapping): delivered, ``sent``.
     * Return ``{address: (code, reply)}``: delivered to everyone except these
       recipients. The row is ``sent``, or ``failed``/``bounced`` when its
-      ``To`` address is among them. Entries of another shape, and return
-      values that are not mappings (such as a provider's response), are
-      ignored.
+      ``To`` address is among them. An entry keyed by one of the message's
+      recipients is a refusal whatever its value (a ``[code, reply]`` list or
+      a ``"550 5.1.1 ..."`` string is read the same way). Other entries, and
+      return values that are not mappings (such as a provider's response),
+      are ignored.
     * Raise :class:`PermanentSendError`: this message was not delivered; the
       run goes on. Pass the reply as ``smtp_code=`` and ``smtp_error=`` so a
       bounce (such as ``550``, ``"5.1.1 no such user"``) is recorded as
@@ -220,6 +224,7 @@ class _DataPhase:
 
     def __init__(self, smtp: smtplib.SMTP, timeout: float | None) -> None:
         self.sent = False
+        self.hooked = False  # False for a connection without data() and send(), such as a test double
         self._smtp = smtp
         self._timeout = timeout
 
@@ -229,6 +234,7 @@ class _DataPhase:
         original_send = getattr(smtp, "send", None)
         if original_data is None or original_send is None:
             return self
+        self.hooked = True
 
         def data(msg: Any) -> Any:
             writes = 0
@@ -321,11 +327,14 @@ def _text(reply: bytes | str) -> str:
 
 
 def _describe_refused(refused: Mapping[str, object]) -> str:
-    """``{"a@x.org": (550, b"5.1.1 no such user")}`` as ``a@x.org (550 5.1.1 no such user)``."""
+    """``{"a@x.org": (550, b"5.1.1 no such user")}`` as ``a@x.org (550 5.1.1 no such user)``.
+
+    A code of None (a transport's refusal without one) is left out.
+    """
     parts = []
     for address, reply in refused.items():
         if isinstance(reply, tuple) and len(reply) == 2:
-            reply = f"{reply[0]} {_text(reply[1])}"
+            reply = _text(reply[1]) if reply[0] is None else f"{reply[0]} {_text(reply[1])}"
         parts.append(f"{address} ({reply})")
     return ", ".join(parts)
 
@@ -338,6 +347,17 @@ def _reason(error: BaseException) -> str:
     if isinstance(error, smtplib.SMTPResponseException):
         return f"{error.smtp_code} {_text(error.smtp_error)}"
     return str(error) or type(error).__name__
+
+
+#: Appended to an error's text when the other recipients of the message have it.
+_OTHERS = "; the other recipients were sent the message"
+
+
+def _noted(error: _E, delivered: bool) -> _E:
+    """``error``, with :data:`_OTHERS` added to its text when ``delivered``; type and attributes are kept."""
+    if delivered and error.args and isinstance(error.args[0], str) and not error.args[0].endswith(_OTHERS):
+        error.args = (error.args[0] + _OTHERS, *error.args[1:])
+    return error
 
 
 def _temporary(reply: tuple[int, bytes]) -> bool:
@@ -537,10 +557,10 @@ def _open_error(cfg: SMTPConfig, step: str, exc: BaseException) -> str:
 class SMTPTransport:
     """Deliver over SMTP with TLS, automatic reconnection, and retries.
 
-    Temporary failures (SMTP 4xx replies, including a 4xx refusal of a
-    recipient, and dropped connections) are retried up to ``max_retries``
-    times with exponential backoff, but only until the message data has been
-    sent. A connection lost after that raises :class:`UncertainSendError`
+    Temporary failures (SMTP 4xx replies, including a 4xx refusal of the
+    ``To`` address, and dropped connections) are retried up to
+    ``max_retries`` times with exponential backoff, but only until the
+    message data has been sent. A connection lost after that raises :class:`UncertainSendError`
     instead, because the server may already have the message. Permanent 5xx
     replies for a recipient raise :class:`PermanentSendError` so the run can
     continue with the next person. Authentication failures raise
@@ -554,7 +574,11 @@ class SMTPTransport:
     When the server accepts the message for some recipients and refuses
     others, :meth:`send` returns the refusals. A temporary refusal of a main
     (``To``) recipient is retried for the temporarily refused addresses only,
-    so the others do not get a second copy.
+    so the others do not get a second copy. A temporary refusal of a ``Cc``
+    or ``Bcc`` address alone is returned with the others and not retried.
+    When a retry for the ``To`` address fails after the others were sent the
+    message, the error says so ("the other recipients were sent the
+    message"), and :attr:`accepted` lists them.
 
     Args:
         config: Server settings.
@@ -578,6 +602,17 @@ class SMTPTransport:
         #: True when the last send was interrupted (e.g. Ctrl-C) after the
         #: message was written, so it may have been delivered.
         self.unconfirmed = False
+        #: While :meth:`send` raises (a send error, Ctrl-C), the recipients
+        #: the server took in that call: after a partial delivery, the ``Cc``
+        #: and ``Bcc`` addresses that have the message although the ``To``
+        #: address does not. Empty after :meth:`send` returns.
+        self.accepted: list[str] = []
+        #: While :meth:`send` raises, whether a main (``To``) recipient may
+        #: have the message: an attempt for it wrote the end of the message
+        #: data, or the server's answer to it accepted one of them. False
+        #: after :meth:`send` returns, and when every attempt for the ``To``
+        #: address was refused or failed before the message data ended.
+        self.transmitted = False
         #: The largest message the server accepts, in bytes, from the SIZE in
         #: its EHLO reply (RFC 1870); None until :meth:`open`, or when it
         #: states no limit.
@@ -655,110 +690,146 @@ class SMTPTransport:
         """
         attempt = 0
         self.unconfirmed = False
+        self.accepted = []
+        self.transmitted = False
         sender, pending, main = _envelope(message)
         if envelope_from is not None:
             sender = envelope_from
         envelope = envelope_from is not None
         refused: dict[str, tuple[int, bytes]] = {}  # for good, while others were sent the message
         delivered = False  # the server has taken the message for at least one recipient
+        accepted: list[str] = []  # the recipients the server took in this call
+        transmitted = False  # a main recipient may have the message
+        in_flight = False  # sendmail was called for main recipients and its outcome is not known yet
+        phase: _DataPhase | None = None
         error: Exception
-        while True:
-            phase: _DataPhase | None = None
-            try:
-                if self._smtp is None:
-                    self.open()
-                smtp = self._smtp
-                assert smtp is not None
-                payload, options = _wire(smtp, message, sender, pending)
-                phase = _DataPhase(smtp, self.data_timeout)
-                with phase:
-                    result = smtp.sendmail(sender, pending, payload, options)
-            except smtplib.SMTPRecipientsRefused as exc:  # nobody was sent the message this time
-                if any(code == 421 for code, _ in exc.recipients.values()):
-                    self.close()  # smtplib has already dropped the connection
-                if account := _refused_account(exc, sender, envelope=envelope):
-                    raise account from exc
-                permanent = {address: reply for address, reply in exc.recipients.items() if not _temporary(reply)}
-                if permanent.keys() & main or len(permanent) == len(exc.recipients):
-                    if delivered:  # a retry for the main recipient, after the others were sent it
-                        refused.update(exc.recipients)
-                        return refused
-                    code, text = _reply(exc, main)
-                    raise PermanentSendError(_reason(exc), smtp_code=code, smtp_error=text) from exc
-                refused.update(permanent)
-                pending = [address for address in pending if address not in permanent]
-                error = exc
-            except smtplib.SMTPResponseException as exc:
-                if exc.smtp_code == 421:
-                    self.close()  # the server is closing the connection
-                if account := _refused_account(exc, sender, envelope=envelope):
-                    raise account from exc
-                if 500 <= exc.smtp_code < 600:
-                    raise PermanentSendError(
-                        _reason(exc), smtp_code=exc.smtp_code, smtp_error=_text(exc.smtp_error)
-                    ) from exc
-                self.close()
-                if phase is not None and phase.sent and not 400 <= exc.smtp_code < 500:
-                    # Only a 4xx reply says the server did not take the message. A
-                    # reply cut short, garbled or otherwise unexpected says nothing.
-                    raise UncertainSendError(
-                        f"unclear reply after the message was sent ({_reason(exc)}); "
-                        "the server may have accepted it, so it was not sent again"
-                    ) from exc
-                error = exc
-            except smtplib.SMTPNotSupportedError as exc:  # e.g. SMTPUTF8 needed but not offered
-                raise PermanentSendError(str(exc)) from exc
-            except OSError as exc:  # dropped connection, timeout, TLS failure (smtplib errors are OSErrors too)
-                self._smtp = None  # reconnect on the next attempt
-                if phase is not None and phase.sent:
-                    raise UncertainSendError(
-                        f"connection lost after the message was sent ({str(exc) or type(exc).__name__}); "
-                        "the server may have accepted it, so it was not sent again"
-                    ) from exc
-                error = exc
-            except MessageError as exc:  # a header the generator cannot write
-                raise PermanentSendError(f"the message cannot be written: {exc}") from exc
-            except FatalSendError as exc:  # from open(): reconnecting failed
-                if not _temporary_open_failure(exc.__cause__):
+        try:
+            while True:
+                phase = None
+                in_flight = False
+                try:
+                    if self._smtp is None:
+                        self.open()
+                    smtp = self._smtp
+                    assert smtp is not None
+                    payload, options = _wire(smtp, message, sender, pending)
+                    phase = _DataPhase(smtp, self.data_timeout)
+                    holds_main = any(address in main for address in pending)
+                    with phase:
+                        in_flight = holds_main
+                        result = smtp.sendmail(sender, pending, payload, options)
+                    # `in` does not iterate the result, so this runs before anything else reads it.
+                    transmitted = transmitted or any(a not in result for a in pending if a in main)
+                    in_flight = False
+                except smtplib.SMTPRecipientsRefused as exc:  # nobody was sent the message this time
+                    in_flight = False
+                    if any(code == 421 for code, _ in exc.recipients.values()):
+                        self.close()  # smtplib has already dropped the connection
+                    if account := _refused_account(exc, sender, envelope=envelope):
+                        raise _noted(account, delivered) from exc
+                    permanent = {address: reply for address, reply in exc.recipients.items() if not _temporary(reply)}
+                    if permanent.keys() & main or len(permanent) == len(exc.recipients):
+                        if delivered:  # a retry for the main recipient, after the others were sent it
+                            refused.update(exc.recipients)
+                            return refused
+                        code, text = _reply(exc, main)
+                        raise PermanentSendError(_reason(exc), smtp_code=code, smtp_error=text) from exc
+                    refused.update(permanent)
+                    pending = [address for address in pending if address not in permanent]
+                    error = exc
+                except smtplib.SMTPResponseException as exc:
+                    if 400 <= exc.smtp_code < 600:  # a clear refusal: the server did not take it
+                        in_flight = False
+                    if exc.smtp_code == 421:
+                        self.close()  # the server is closing the connection
+                    if account := _refused_account(exc, sender, envelope=envelope):
+                        raise _noted(account, delivered) from exc
+                    if 500 <= exc.smtp_code < 600:
+                        raise _noted(
+                            PermanentSendError(_reason(exc), smtp_code=exc.smtp_code, smtp_error=_text(exc.smtp_error)),
+                            delivered,
+                        ) from exc
+                    self.close()
+                    if phase is not None and phase.sent and not 400 <= exc.smtp_code < 500:
+                        # Only a 4xx reply says the server did not take the message. A
+                        # reply cut short, garbled or otherwise unexpected says nothing.
+                        raise _noted(
+                            UncertainSendError(
+                                f"unclear reply after the message was sent ({_reason(exc)}); "
+                                "the server may have accepted it, so it was not sent again"
+                            ),
+                            delivered,
+                        ) from exc
+                    in_flight = False
+                    error = exc
+                except smtplib.SMTPNotSupportedError as exc:  # e.g. SMTPUTF8 needed but not offered
+                    in_flight = False
+                    raise _noted(PermanentSendError(str(exc)), delivered) from exc
+                except OSError as exc:  # dropped connection, timeout, TLS failure (smtplib errors are OSErrors too)
+                    self._smtp = None  # reconnect on the next attempt
+                    if phase is not None and phase.sent:
+                        raise _noted(
+                            UncertainSendError(
+                                f"connection lost after the message was sent ({str(exc) or type(exc).__name__}); "
+                                "the server may have accepted it, so it was not sent again"
+                            ),
+                            delivered,
+                        ) from exc
+                    in_flight = False  # retried below, so it was not sent
+                    error = exc
+                except MessageError as exc:  # a header the generator cannot write
+                    raise _noted(PermanentSendError(f"the message cannot be written: {exc}"), delivered) from exc
+                except FatalSendError as exc:  # from open(): reconnecting failed
+                    if not _temporary_open_failure(exc.__cause__):
+                        _noted(exc, delivered)
+                        raise
+                    error = exc
+                except BaseException:  # Ctrl-C and the like: let the caller log it if it may have arrived
+                    self.unconfirmed = phase is not None and phase.sent
+                    if self._smtp is not None:
+                        try:
+                            self._smtp.close()  # the conversation is out of step; do not reuse it
+                        except OSError:
+                            pass
+                        self._smtp = None
                     raise
-                error = exc
-            except BaseException:  # Ctrl-C and the like: let the caller log it if it may have arrived
-                self.unconfirmed = phase is not None and phase.sent
-                if self._smtp is not None:
-                    try:
-                        self._smtp.close()  # the conversation is out of step; do not reuse it
-                    except OSError:
-                        pass
-                    self._smtp = None
-                raise
-            else:
-                delivered = True
-                missed = {address: reply for address, reply in result.items() if address in main}
-                if missed and (
-                    account := _refused_account(smtplib.SMTPRecipientsRefused(missed), sender, envelope=envelope)
-                ):
-                    raise account  # the main recipient did not get it; a Cc or Bcc did
-                retry = {address: reply for address, reply in result.items() if _temporary(reply)}
-                if not retry.keys() & main:
-                    refused.update(result)
-                    return refused
-                refused.update({address: reply for address, reply in result.items() if address not in retry})
-                pending = list(retry)  # the others have it now
-                error = smtplib.SMTPRecipientsRefused(retry)
-            attempt += 1
-            if attempt > self.max_retries:
-                if isinstance(error, FatalSendError):  # the server stayed out of reach
-                    raise FatalSendError(
-                        f"lost the connection to {self.config.host}:{self.config.port} and could not "
-                        f"reconnect in {self.max_retries} retries ({_reason(error.__cause__ or error)})"
-                    ) from error
-                reason = f"gave up after {self.max_retries} retries: {_reason(error)}"
-                others = "; the other recipients were sent the message" if delivered else ""
-                code, text = _reply(error, main)
-                raise PermanentSendError(reason + others, smtp_code=code, smtp_error=text) from error
-            delay = self.backoff**attempt
-            logger.warning("temporary failure (%s); retrying in %.0fs", _reason(error), delay)
-            time.sleep(delay)
+                else:
+                    delivered = True
+                    accepted.extend(address for address in pending if address not in result)
+                    missed = {address: reply for address, reply in result.items() if address in main}
+                    if missed and (
+                        account := _refused_account(smtplib.SMTPRecipientsRefused(missed), sender, envelope=envelope)
+                    ):
+                        raise _noted(account, delivered)  # the main recipient did not get it; a Cc or Bcc did
+                    retry = {address: reply for address, reply in result.items() if _temporary(reply)}
+                    if not retry.keys() & main:
+                        refused.update(result)
+                        return refused
+                    refused.update({address: reply for address, reply in result.items() if address not in retry})
+                    pending = list(retry)  # the others have it now
+                    error = smtplib.SMTPRecipientsRefused(retry)
+                attempt += 1
+                if attempt > self.max_retries:
+                    if isinstance(error, FatalSendError):  # the server stayed out of reach
+                        raise _noted(
+                            FatalSendError(
+                                f"lost the connection to {self.config.host}:{self.config.port} and could not "
+                                f"reconnect in {self.max_retries} retries ({_reason(error.__cause__ or error)})"
+                            ),
+                            delivered,
+                        ) from error
+                    reason = f"gave up after {self.max_retries} retries: {_reason(error)}"
+                    code, text = _reply(error, main)
+                    raise _noted(PermanentSendError(reason, smtp_code=code, smtp_error=text), delivered) from error
+                delay = self.backoff**attempt
+                logger.warning("temporary failure (%s); retrying in %.0fs", _reason(error), delay)
+                time.sleep(delay)
+        except BaseException:
+            if in_flight and phase is not None and (phase.sent or not phase.hooked):
+                transmitted = True  # the end of the message was written, or nothing says it was not
+            self.accepted = accepted
+            self.transmitted = transmitted
+            raise
 
     def __enter__(self) -> SMTPTransport:
         self.open()

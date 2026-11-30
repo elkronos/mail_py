@@ -67,8 +67,8 @@ unencrypted.
 - The CLI sends at most **20 messages per minute** by default (`--rate`). In
   Python, set `min_interval=` in seconds. Sending bursts is a common trigger
   for provider throttling.
-- **Temporary** failures (4xx replies, including a 4xx refusal of a recipient
-  such as greylisting, dropped connections, timeouts) are
+- **Temporary** failures (4xx replies, including a 4xx refusal of the `To`
+  address such as greylisting, dropped connections, timeouts) are
   retried up to 3 times with exponential backoff (2 s, 4 s, 8 s), reconnecting
   as needed, but only until the whole message has been written to the
   server. If the connection drops after that, or the reply is cut short or
@@ -116,11 +116,15 @@ unencrypted.
   message doesn't send a burst.
 - If the server accepts a message for the main recipient but refuses a `Cc`
   or `Bcc`, the message counts as `sent`, with the refusal noted in `detail`.
+  A temporary (4xx) refusal of a `Cc` or `Bcc`, such as greylisting, is noted
+  the same way and not retried.
 - If the server refuses the main (`To`) recipient, the row is `failed`, even
   when it accepted a `Cc` or `Bcc`. Those recipients were sent the message,
   and `--resume` sends it again to everyone on the row, so they get a second
   copy. A temporary (4xx) refusal of the main recipient is retried for the
-  refused addresses only.
+  refused addresses only. When that retry fails, or you press Ctrl-C while it
+  waits, the row is `failed` and its `detail` ends with "the other recipients
+  were sent the message".
 
 ## What the server receives
 
@@ -252,8 +256,12 @@ What `send` returns or raises decides the recipient's status:
 | raises `FatalSendError` or `AccountRefusedError` | nothing more can be sent (a bad key, a quota) | `failed`, sent by `--resume` | stops |
 | raises anything else | a bug or an unhandled case | `uncertain` | stops with `TransportError` |
 
-Other return values, such as a provider's response object, are ignored, and
-so are entries of a returned mapping that aren't `(code, reply)` pairs.
+Other return values, such as a provider's response object, are ignored. In a
+returned mapping, an entry keyed by one of the message's recipients is a
+refusal whatever its value: a `[550, "5.1.1 ..."]` list or a `"550 5.1.1
+..."` string is read as the code and the reply, and any other value is
+recorded as text without a code. Other entries, such as `{"id":
+"prov-123"}`, are ignored.
 Pass a provider's bounce as `PermanentSendError(text, smtp_code=550,
 smtp_error="5.1.1 ...")` to have it recorded as `bounced`. `mail_merge`
 doesn't retry anything itself, so `send` should retry throttling and

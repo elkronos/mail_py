@@ -880,3 +880,30 @@ def test_old_bounced_records_are_checked_again(people, fake_smtp, tmp_path):
         f"1 bounced record(s) in {log} are no longer counted as bounces (for example 5.1.90, a daily limit) "
         "and will be tried again"
     ) in [i.message for i in report.issues if i.where == "send log"]
+
+
+class _InterruptedReply(dict):
+    """A sendmail result whose reading is cut short by Ctrl-C, after the server accepted the message."""
+
+    def items(self):
+        raise KeyboardInterrupt
+
+
+def test_interrupt_after_the_server_accepted_is_uncertain(people, fake_smtp, monkeypatch, tmp_path):
+    log = tmp_path / "log.jsonl"
+    sendmail = fake_smtp.sendmail
+
+    def accepted_then_interrupted(self, *args, **kwargs):
+        sendmail(self, *args, **kwargs)
+        return _InterruptedReply()
+
+    monkeypatch.setattr(fake_smtp, "sendmail", accepted_then_interrupted)
+    transport = gmail()
+    with pytest.raises(KeyboardInterrupt):
+        mail_merge(TPL, people, sender=SENDER, dry_run=False, transport=transport, log_path=log)
+    assert transport.transmitted is True
+    assert [(r["to"], r["status"]) for r in read_log(log)] == [("ann@example.org", "uncertain")]
+    monkeypatch.setattr(fake_smtp, "sendmail", sendmail)
+    again = mail_merge(TPL, people, sender=SENDER, dry_run=False, transport=gmail(), log_path=log, resume=True)
+    assert [r.status for r in again.results] == ["skipped", "sent", "sent", "sent"]
+    assert [m["To"] for c in fake_smtp.instances for m in c.sent].count("ann@example.org") == 1
