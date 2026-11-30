@@ -27,24 +27,27 @@ import json
 import time
 import urllib.error
 import urllib.request
+from email.message import EmailMessage
 
 from email_merge_tool import AccountRefusedError, FatalSendError, PermanentSendError, UncertainSendError, wire_bytes
 
 
 class HTTPTransport:
-    def __init__(self, url, api_key, *, retries=3, backoff=2.0, timeout=30.0):
+    def __init__(
+        self, url: str, api_key: str, *, retries: int = 3, backoff: float = 2.0, timeout: float = 30.0
+    ) -> None:
         if not url.startswith(("https://", "http://")):  # urlopen would also read file: URLs
             raise ValueError(f"not an http(s) URL: {url!r}")
         self.url, self.api_key = url, api_key
         self.retries, self.backoff, self.timeout = retries, backoff, timeout
 
-    def open(self):
+    def open(self) -> None:
         pass  # nothing to connect; a provider with a "check the key" call could use it here
 
-    def close(self):
+    def close(self) -> None:
         pass
 
-    def send(self, message):
+    def send(self, message: EmailMessage) -> None:
         body = json.dumps({"raw": base64.b64encode(wire_bytes(message)).decode("ascii")}).encode("ascii")
         headers = {"Authorization": f"Bearer {self.api_key}", "Content-Type": "application/json"}
         request = urllib.request.Request(self.url, data=body, headers=headers, method="POST")  # noqa: S310

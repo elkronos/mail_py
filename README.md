@@ -95,6 +95,8 @@ an HTML newsletter with unsubscribe headers, and a complete survey experiment
 pip install -e ".[dev,docs]"
 pytest               # tests, including a local SMTP server (aiosmtpd) and TLS (trustme)
 ruff check . && ruff format --check .
+mypy                 # strict type check of the package
+mkdocs build --strict
 mkdocs serve         # documentation at http://127.0.0.1:8000
 ```
 

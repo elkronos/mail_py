@@ -44,9 +44,22 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.13"
-      - run: python -m pip install ruff
-      - run: ruff check src tests examples
-      - run: ruff format --check src tests examples
+      - run: python -m pip install -e ".[dev]"
+      - run: ruff check .
+      - run: ruff format --check .
+      - name: Type check the package (mypy --strict, settings in pyproject.toml)
+        if: ${{ !cancelled() }}
+        run: mypy
+      - name: Type check the examples
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          status=0
+          for target in examples/*/ examples/*.py; do
+            case $target in */__pycache__/) continue ;; esac
+            mypy "$target" || status=1
+          done
+          exit $status
 
   build:
     runs-on: ubuntu-latest
