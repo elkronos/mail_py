@@ -31,7 +31,7 @@ Without `--send`, the command validates everything, prints the first message
 | `--strata COLUMN` | Stratify the assignment on this column. Repeatable. |
 | `--weights 2,1` | Allocation ratio between templates (default equal). |
 | `--variant-field COLUMN` | Use a column naming each row's template, instead of `--seed`. |
-| `--assignments FILE` | Write the assignment table (CSV). |
+| `--assignments FILE` | Write the assignment table (CSV). A new file is readable by you only; a symbolic link at FILE is replaced, not followed. |
 | `--send` | Send for real. Requires `--log FILE` or `--no-log`. |
 | `-y, --yes` | Skip the confirmation prompt. |
 | `--service NAME` | `gmail`, `outlook` or `office365`. |
@@ -46,7 +46,7 @@ Without `--send`, the command validates everything, prints the first message
 | `--limit N` | Send at most N messages this run. |
 | `--max-failures N` | Stop after N failed messages in a row (default 5; `0` never stops). Unknown or disabled addresses and full mailboxes don't count, with or without an enhanced status code (`5.1.1`, `5.2.2`, a plain `550 User unknown`). |
 | `--rate PER_MIN` | Maximum send rate (default 20 per minute; `0` for no limit). |
-| `--output-dir DIR` | Dry run: save every message as a `.eml` file. The `.eml` files an earlier dry run wrote to DIR are deleted first; other files are left alone. |
+| `--output-dir DIR` | Dry run: save every message as a `.eml` file. The `.eml` files an earlier dry run wrote to DIR are deleted first; other files are left alone. New files and a new DIR are readable by you only, and a symbolic link in place of a file stops the dry run. |
 | `--preview N` | Dry run: print the first N messages (default 1). |
 | `--version` | Print the version and exit. |
 

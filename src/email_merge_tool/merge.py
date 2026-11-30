@@ -680,6 +680,13 @@ def _check_send_log(path: Path, resume: bool, keys: set[str]) -> tuple[set[str],
     would skip nobody because the log is missing or belongs to other people),
     or a warning when a resume finds nothing to skip.
     """
+    if path.is_symlink():
+        return set(), Issue(
+            None,
+            "error",
+            f"{path} is a symbolic link; give the path of the log file itself, which is never written through a link",
+            where="send log",
+        )
     logged = sent_addresses(path)
     if not resume:
         return logged, _reuse_issue(path, logged) if logged else None

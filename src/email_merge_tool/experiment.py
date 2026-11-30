@@ -29,6 +29,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
+from . import _files
 from .data import normalize_address
 
 __all__ = ["Assignment", "assign_variants", "write_assignments"]
@@ -122,9 +123,14 @@ def write_assignments(
     seed: int | str,
     strata: str | Sequence[str] | None = None,
 ) -> None:
-    """Write assignments to CSV (address, variant, stratum columns, seed) for analysis."""
+    """Write assignments to CSV (address, variant, stratum columns, seed) for analysis.
+
+    The file is written in full and then put in place, readable by its owner
+    only when it is new (mode 0o600 on POSIX). A symbolic link at ``path`` is
+    replaced, never written through.
+    """
     strata_cols = [strata] if isinstance(strata, str) else list(strata or [])
-    with Path(path).open("w", encoding="utf-8", newline="") as handle:
+    with _files.replace_private(Path(path)) as handle:
         writer = csv.writer(handle)
         writer.writerow(["address", "variant", *strata_cols, "seed"])
         for a in assignments:

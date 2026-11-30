@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import os
 import re
 import smtplib
 import ssl
@@ -16,6 +17,7 @@ from email.utils import getaddresses
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol, TextIO, TypeVar, runtime_checkable
 
+from ._files import make_private_dir, open_private, refuse_link, write_private
 from .errors import EmailMergeError
 from .message import wire_bytes
 
@@ -851,6 +853,10 @@ class DryRunTransport:
     go; :func:`~email_merge_tool.mail_merge` treats every run with it as a
     dry run, since it sends nothing (``delivers`` is false).
 
+    New files are readable by their owner only (mode 0o600 on POSIX, and
+    0o700 for a new directory), and a symbolic link in place of a file is
+    refused, since the messages hold personal data.
+
     The directory keeps a list of the files a dry run wrote, in
     ``.email-merge-dry-run``. The next dry run into the same directory first
     deletes those files, so the directory shows the latest run only. Other
@@ -876,13 +882,14 @@ class DryRunTransport:
         if self.output_dir is None:
             return
         try:
-            self.output_dir.mkdir(parents=True, exist_ok=True)
+            make_private_dir(self.output_dir)
             manifest = self.output_dir / self.MANIFEST
+            refuse_link(manifest)
             if manifest.is_file():
                 for name in manifest.read_text(encoding="utf-8").splitlines():
                     if _EML_NAME.fullmatch(name):  # a plain file name this class writes, never a path
                         (self.output_dir / name).unlink(missing_ok=True)
-            self._manifest = manifest.open("w", encoding="utf-8")
+            self._manifest = os.fdopen(open_private(manifest, os.O_WRONLY | os.O_TRUNC), "w", encoding="utf-8")
         except OSError as exc:
             raise FatalSendError(f"cannot write the dry-run messages to {self.output_dir}: {exc}") from exc
 
@@ -897,7 +904,7 @@ class DryRunTransport:
             try:
                 self._manifest.write(name + "\n")  # listed first, so a file is never left unlisted
                 self._manifest.flush()
-                (self.output_dir / name).write_bytes(wire_bytes(message, keep_bcc=True))
+                write_private(self.output_dir / name, wire_bytes(message, keep_bcc=True))
             except (OSError, MessageError) as exc:
                 raise FatalSendError(f"cannot write {self.output_dir / name}: {exc}") from exc
         return {}

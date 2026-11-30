@@ -28,6 +28,7 @@ from email.utils import getaddresses
 from pathlib import Path
 from typing import Any
 
+from ._files import make_private_dir, open_private
 from .data import DataError, is_valid_address, normalize_address
 from .transport import _bounced
 
@@ -37,12 +38,17 @@ _WINDOWS_LOCK_OFFSET = 2**31 - 2
 
 
 class SendLog:
-    """Append records to a JSON Lines file (one JSON object per line)."""
+    """Append records to a JSON Lines file (one JSON object per line).
+
+    A new log is created readable by its owner only (mode 0o600 on POSIX), in
+    a new directory with mode 0o700, and a log path that is a symbolic link
+    is refused with OSError.
+    """
 
     def __init__(self, path: str | Path) -> None:
         self.path = Path(path)
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        self._handle = self.path.open("a", encoding="utf-8")
+        make_private_dir(self.path.parent)
+        self._handle = os.fdopen(open_private(self.path, os.O_WRONLY | os.O_APPEND), "a", encoding="utf-8")
         self._windows_lock = False
         if self.path.stat().st_size:
             with self.path.open("rb") as existing:

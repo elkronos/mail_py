@@ -10,6 +10,12 @@ server's reply behind a failure or bounce, such as `550` and `"5.1.1"`, and
 are `null` otherwise. Lines are flushed and `fsync`-ed as they are written, so
 the log survives a crash or power loss. Dry runs don't write to the log.
 
+The log names everyone you mailed, so a new log is created readable by you
+only (mode `0600` on Linux and macOS, in a new folder with mode `0700`), and a
+log path that is a symbolic link is refused. The dry run's `.eml` files and
+the assignment table are created the same way. On Windows the folder's
+permissions decide who can read them.
+
 **Use one log file per mailing.** The log records *who has received this
 mailing*. Reusing it for a different mailing would skip everyone from the
 first one.
