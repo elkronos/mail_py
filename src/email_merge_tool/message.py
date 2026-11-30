@@ -374,7 +374,11 @@ def _extra_header(name: str, value: str) -> str | BaseHeader:
 
 
 def _unsubscribe_uris(value: str) -> list[str]:
-    """Split a List-Unsubscribe value into its ``<URI>`` parts, or raise ValueError."""
+    """Split a List-Unsubscribe value into its ``<URI>`` parts, or raise ValueError.
+
+    Each URI must be an ``https:`` or ``http:`` URL with a host, or a
+    ``mailto:`` address, which are the kinds mail clients act on.
+    """
     if "\r" in value or "\n" in value:
         raise ValueError("List-Unsubscribe value contains a line break")
     if not value.isascii():
@@ -391,6 +395,19 @@ def _unsubscribe_uris(value: str) -> list[str]:
         position = match.end()
     if not uris:
         raise ValueError("List-Unsubscribe is empty")
+    for uri in uris:
+        try:
+            parts = urllib.parse.urlsplit(uri[1:-1])
+            host = parts.hostname
+        except ValueError:
+            raise ValueError(f"List-Unsubscribe URI {uri} is not a valid URL") from None
+        scheme = parts.scheme.lower()
+        if scheme in ("https", "http") and not host:
+            raise ValueError(f"List-Unsubscribe URI {uri} has no host name")
+        if scheme == "mailto" and "@" not in parts.path:
+            raise ValueError(f"List-Unsubscribe URI {uri} has no address after mailto:")
+        if scheme not in ("https", "http", "mailto"):
+            raise ValueError(f"List-Unsubscribe URIs must start with https:, http: or mailto:, got {uri}")
     return uris
 
 
@@ -421,12 +438,13 @@ def build_message(
             of the ``Message-ID``.
         list_unsubscribe: Already-rendered value for the ``List-Unsubscribe``
             header (RFC 2369), e.g. ``"<https://example.org/u?id=42>"``: one
-            or more ASCII URIs in angle brackets, separated by commas. It is
-            written as given (never RFC 2047-encoded), folded only between
-            URIs, and may be up to 980 characters long.
+            or more ASCII URIs in angle brackets, separated by commas, each
+            an ``https:`` or ``http:`` URL with a host or a ``mailto:``
+            address. It is written as given (never RFC 2047-encoded), folded
+            only between URIs, and may be up to 980 characters long.
         one_click_unsubscribe: Also add ``List-Unsubscribe-Post:
             List-Unsubscribe=One-Click`` (RFC 8058). Only valid when
-            ``list_unsubscribe`` contains an ``https:`` URI, and it only works
+            ``list_unsubscribe`` contains an ``https:`` URL, and it only works
             if your provider DKIM-signs the message.
         attachments: Files to attach. The MIME type comes from the file
             extension (see :func:`attachment_type`), and text files that are
@@ -468,7 +486,7 @@ def build_message(
             raise ValueError(f"List-Unsubscribe is longer than the {_MAX_LINE - 18} characters a header line allows")
         msg["List-Unsubscribe"] = _verbatim_header("List-Unsubscribe", [u + "," for u in uris[:-1]] + uris[-1:])
         if one_click_unsubscribe:
-            if not any(u.lower().startswith("<https:") for u in uris):
+            if not any(urllib.parse.urlsplit(u[1:-1]).scheme.lower() == "https" for u in uris):
                 raise ValueError("one-click unsubscribe (RFC 8058) requires an <https://...> List-Unsubscribe URI")
             msg["List-Unsubscribe-Post"] = _verbatim_header("List-Unsubscribe-Post", ["List-Unsubscribe=One-Click"])
     elif one_click_unsubscribe:

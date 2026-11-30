@@ -4,6 +4,7 @@ import copy
 import pickle
 import re
 import smtplib
+import urllib.parse
 from datetime import datetime, timedelta, timezone
 from email import message_from_bytes, policy
 from email.header import decode_header, make_header
@@ -117,10 +118,94 @@ def test_bad_list_unsubscribe_values_are_refused(value, error):
         build_message(rendered(), sender=SENDER, list_unsubscribe=value)
 
 
-def test_non_ascii_unsubscribe_value_fails_its_row(people):
-    rows = [dict(p, token="tök" if p["id"] == "3" else "ok") for p in people]
+def test_non_ascii_unsubscribe_url_fails_its_row(people):
+    rows = [dict(p, link="https://example.org/u/" + ("tök" if p["id"] == "3" else "ok")) for p in people]
     with pytest.raises(DataError, match="row 3: List-Unsubscribe must be ASCII"):
-        mail_merge(TPL, rows, sender=SENDER, list_unsubscribe="<https://example.org/u?t={token}>")
+        mail_merge(TPL, rows, sender=SENDER, list_unsubscribe="<{link}>")
+
+
+def test_unsubscribe_placeholders_are_percent_encoded(people):
+    rows = [dict(p, list="", token="") for p in people]
+    rows[0].update(email="ann+news@example.org", list="R&D #2", token="tök")
+    report = mail_merge(
+        TPL,
+        rows,
+        sender=SENDER,
+        list_unsubscribe=(
+            "<https://example.org/u?e={email}&l={list|all}&t={token|x}>, <mailto:u@example.org?subject={id}>"
+        ),
+        one_click_unsubscribe=True,
+    )
+    header = report.messages[0]["List-Unsubscribe"]
+    assert header == (
+        "<https://example.org/u?e=ann%2Bnews%40example.org&l=R%26D%20%232&t=t%C3%B6k>, <mailto:u@example.org?subject=1>"
+    )
+    query = urllib.parse.urlsplit(header.split(">")[0][1:]).query
+    assert urllib.parse.parse_qs(query) == {"e": ["ann+news@example.org"], "l": ["R&D #2"], "t": ["tök"]}
+    assert report.messages[1]["List-Unsubscribe"].startswith("<https://example.org/u?e=bo%40example.org&l=all&t=x>")
+
+
+def test_unsubscribe_values_cannot_add_a_uri(people):
+    rows = [dict(p, id="1>, <mailto:evil@evil.example") if p["id"] == "1" else p for p in people]
+    report = mail_merge(TPL, rows, sender=SENDER, list_unsubscribe="<https://example.org/u?id={id}>")
+    assert (
+        report.messages[0]["List-Unsubscribe"] == "<https://example.org/u?id=1%3E%2C%20%3Cmailto%3Aevil%40evil.example>"
+    )
+    rows = [dict(p, link=f"https://example.org/u/{p['id']}") for p in people]
+    rows[1]["link"] = "https://example.org/u/2>, <mailto:evil@evil.example"
+    with pytest.raises(DataError, match="row 2: List-Unsubscribe .* has 2 URIs, and list_unsubscribe has 1") as caught:
+        mail_merge(TPL, rows, sender=SENDER, list_unsubscribe="<{link}>")
+    assert len(caught.value.issues) == 1
+
+
+def test_mailto_address_placeholder_is_inserted_as_is(people):
+    rows = [dict(p, unsub=f"leave+{p['id']}@lists.example.org") for p in people]
+    report = mail_merge(TPL, rows, sender=SENDER, list_unsubscribe="<MAILTO:{unsub}?subject=unsubscribe%20{id}>")
+    assert report.messages[0]["List-Unsubscribe"] == "<MAILTO:leave+1@lists.example.org?subject=unsubscribe%201>"
+    rows[1]["unsub"] = "u@example.org>, <https://evil.example/"
+    with pytest.raises(DataError, match="row 2: List-Unsubscribe .* has 2 URIs, and list_unsubscribe has 1"):
+        mail_merge(TPL, rows, sender=SENDER, list_unsubscribe="<mailto:{unsub}>")
+
+
+def test_list_unsubscribe_without_angle_brackets_is_one_error(people):
+    with pytest.raises(DataError, match="write it in angle brackets: <https://example.org/u") as caught:
+        mail_merge(TPL, people, sender=SENDER, list_unsubscribe="https://example.org/u?id={id}")
+    assert [i.where for i in caught.value.issues] == ["list_unsubscribe"]
+    with pytest.raises(DataError, match="without spaces"):
+        mail_merge(TPL, people, sender=SENDER, list_unsubscribe="<https://example.org/u?id={id} >")
+
+
+@pytest.mark.parametrize(
+    ("value", "error"),
+    [
+        ("<javascript:alert(1)>", "must start with https:, http: or mailto:, got <javascript:alert"),
+        ("<ftp://example.org/u>", "must start with https:, http: or mailto:"),
+        ("<example.org/u>", "must start with https:, http: or mailto:"),
+        ("<https:>", "<https:> has no host name"),
+        ("<https:///u>", "has no host name"),
+        ("<mailto:>", "has no address after mailto:"),
+        ("<https://[::1/u>", "is not a valid URL"),
+    ],
+)
+def test_list_unsubscribe_uris_need_a_usable_scheme(value, error):
+    with pytest.raises(ValueError, match=re.escape(error)):
+        build_message(rendered(), sender=SENDER, list_unsubscribe=value)
+
+
+def test_one_click_needs_an_https_url():
+    with pytest.raises(ValueError, match="requires an <https://...>"):
+        build_message(rendered(), sender=SENDER, list_unsubscribe="<http://example.org/u>", one_click_unsubscribe=True)
+    with pytest.raises(ValueError, match="requires an <https://...>"):
+        build_message(
+            rendered(), sender=SENDER, list_unsubscribe="<mailto:https:@example.org>", one_click_unsubscribe=True
+        )
+    message = build_message(
+        rendered(),
+        sender=SENDER,
+        list_unsubscribe="<mailto:u@example.org>, <HTTPS://example.org/u>",
+        one_click_unsubscribe=True,
+    )
+    assert message["List-Unsubscribe-Post"] == "List-Unsubscribe=One-Click"
 
 
 def test_control_characters_in_data_never_reach_a_header(people):

@@ -198,3 +198,38 @@ def test_fallback_in_subject_headers_and_html_only_template():
         "Hi friend & co",
         "none",
     )
+
+
+def test_url_placeholders_are_percent_encoded():
+    values = {"email": "ann+news@example.org", "list": "R&D #2", "empty": ""}
+    assert fill("?e={email!url}&l={list!url}", values) == "?e=ann%2Bnews%40example.org&l=R%26D%20%232"
+    assert fill("?x={empty!url|a b}", values) == "?x=a%20b"
+    assert (
+        fill('<a href="?l={list!url}">{list}</a>', values, escape_html=True)
+        == '<a href="?l=R%26D%20%232">R&amp;D #2</a>'
+    )
+    assert fill("{{email!url}} {{email!url|x}}", values) == "{email!url} {email!url|x}"
+    assert placeholders("{email!url} {list!url|x} {a!URL} {b!r}") == {"email", "list"}
+
+
+def test_lint_warns_about_link_values_that_need_url_encoding():
+    t = Template(
+        subject="s",
+        text="Unsubscribe: https://example.org/u?e={email}&n={name}\nHi {name}, https://example.org/{ok!url}",
+        html='<a href="https://example.org/p?id={id}">x</a> <a href="{link}">y</a>',
+        name="news",
+    )
+    rows = [
+        {"email": "ann@example.org", "name": "Ann", "id": "1", "ok": "a b", "link": "https://x.org/?a=1&b=2"},
+        {"email": "bo+news@example.org", "name": "Bo Chen", "id": "2#3", "ok": "", "link": ""},
+        {"email": "cy@example.org", "name": "Cy", "id": "3", "ok": "", "link": ""},
+    ]
+    assert [str(i) for i in t.lint(rows)] == [
+        "warning: template 'news': {email} is inside a link, and 1 row(s) have a value with characters that change "
+        "the link, such as row 2: 'bo+news@example.org'; write {email!url} to percent-encode the value",
+        "warning: template 'news': {id} is inside a link, and 1 row(s) have a value with characters that change "
+        "the link, such as row 2: '2#3'; write {id!url} to percent-encode the value",
+        "warning: template 'news': {name} is inside a link, and 1 row(s) have a value with characters that change "
+        "the link, such as row 2: 'Bo Chen'; write {name!url} to percent-encode the value",
+    ]
+    assert t.lint() == [] and t.lint([rows[0], rows[2]]) == []

@@ -80,6 +80,8 @@ and `List-Unsubscribe-Post` (use `list_unsubscribe=` and `--one-click`), and
 | --- | --- |
 | `{first_name}` | the value of the `first_name` column |
 | `{first_name|there}` | the value, or `there` when the cell is empty |
+| `{email!url}` | the value percent-encoded for a link: `ann+news@x.org` gives `ann%2Bnews%40x.org` |
+| `{email!url|none}` | the same, with `none` (also encoded) when the cell is empty |
 | `{{first_name}}` | the literal text `{first_name}` |
 | `{{first_name|there}}` | the literal text `{first_name|there}` |
 | `p { margin: 0 }`, `a{color:red}` | unchanged (not placeholders) |
@@ -99,6 +101,28 @@ like a value. `{middle_name|}` has an empty fallback: the blank is
 intended. A column whose every placeholder has a fallback gets no
 empty-value warning; the column must still exist. The same `{name|fallback}`
 form is used by GMass and similar tools, so their templates work unchanged.
+
+### Links
+
+A value inserted into a link is inserted as it is, so characters that mean
+something in a URL change the link: `+` reads as a space, `&` and `#` end a
+query parameter, and a space ends the link in many mail clients. Write
+`!url` after the name to percent-encode the value:
+
+```text
+Update your preferences: https://example.org/prefs?email={email!url}&list={list!url}
+```
+
+Only letters, digits and `_.-~` are left as they are. Use `!url` for values
+that go inside a link, never for a whole link stored in a column. Validation
+warns when a placeholder inside an `http://` or `https://` link in the body
+has a value with such characters and no `!url`.
+
+The `list_unsubscribe` value (`--list-unsubscribe`) needs no `!url`: every
+placeholder in it is percent-encoded, except one right after `<`, which holds
+the whole URL (`<{unsubscribe_url}>`), and one right after `<mailto:`, which
+holds the address (`<mailto:{unsubscribe_address}>`). See
+[deliverability](deliverability.md).
 
 Numbers from JSON are converted with `str()`. Format them in your data if you
 need a specific style (`"1,250.00"`).

@@ -19,11 +19,19 @@ decided outside this tool, but the tool does its part and makes the rest easy.
 
 The `List-Unsubscribe` value is one or more ASCII URIs in angle brackets,
 separated by commas, such as
-`<https://example.org/u?id={id}>, <mailto:unsub@example.org>`. It is written
+`<https://example.org/u?id={id}>, <mailto:unsub@example.org>`. Each URI is an
+`https:` or `http:` link with a host name, or a `mailto:` address; one-click
+unsubscribe (`--one-click`) needs an `https:` link. Placeholder values are
+percent-encoded, so `ann+news@example.org` in `?e={email}` arrives as
+`ann%2Bnews%40example.org` and a value cannot add a URI. A placeholder right
+after `<` holds a whole URL from your data (`<{unsubscribe_url}>`) and one
+right after `<mailto:` an address; both are inserted as they are, and every
+row must still give as many URIs as the template has. The value is written
 exactly as given and folded only between URIs, so a long tokenized link reaches
-mail clients intact. Percent-encode any non-ASCII characters in the URI. A value
-without angle brackets, with spaces inside a URI, with non-ASCII characters, or
-longer than 980 characters fails validation for its row.
+mail clients intact. A template without angle brackets fails validation once,
+with a hint. A row whose value has another scheme, spaces inside a URI,
+non-ASCII characters, an extra URI, or more than 980 characters fails
+validation for its row.
 
 ## What you must set up (outside this tool)
 

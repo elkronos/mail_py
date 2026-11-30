@@ -77,7 +77,10 @@ def build_parser() -> argparse.ArgumentParser:
         help="envelope sender (MAIL FROM) that receives bounces, e.g. bounces+{id}@example.org; placeholders allowed",
     )
     g.add_argument(
-        "--list-unsubscribe", metavar="VALUE", help='List-Unsubscribe header, e.g. "<https://example.org/u?id={id}>"'
+        "--list-unsubscribe",
+        metavar="VALUE",
+        help="List-Unsubscribe header: https, http or mailto URIs in angle brackets, separated by commas, e.g. "
+        '"<https://example.org/u?id={id}>"; placeholder values are percent-encoded',
     )
     g.add_argument("--one-click", action="store_true", help="add RFC 8058 one-click unsubscribe header")
     g.add_argument(

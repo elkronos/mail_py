@@ -18,6 +18,7 @@
 - New `TransportError` (a `FatalSendError`): an exception from a transport that is not one of the send errors stops the run with it, keeps the original as `__cause__`, and logs the message being sent as `uncertain`. Such exceptions used to escape unlogged and without the report.
 - Tags `vX.Y.Z` are built, tested and published to PyPI by the Release workflow, with attestations and a GitHub release whose notes come from this file.
 - SECURITY.md says how to report a vulnerability privately; CONTRIBUTING.md covers setup, checks, docs and releases; issue templates ask reporters to remove addresses and passwords.
+- `{field!url}` percent-encodes a value for use inside a link (`ann+news@x.org` becomes `ann%2Bnews%40x.org`), and `{field!url|fallback}` adds a fallback. Validation warns when a placeholder inside an `http(s)://` link in the body has a value with `+`, `&`, `#`, `?`, `%`, quotes or spaces and no `!url`.
 
 ### Fixed
 - A provider's response returned by a transport's `send`, such as `{"id": "prov-123"}`, no longer counts as refused recipients; it used to be logged as "some recipients refused".
@@ -47,6 +48,7 @@
 - A dry run with an output directory no longer stops at a `Bcc` that Python 3.10 to 3.12 cannot write; validation reports it for its row.
 - Non-ASCII attachment names too long for one header line, such as 120 Chinese characters, are written as RFC 2231 pieces. They used to fail the row with "Content-Disposition must be ASCII".
 - A subject containing text that looks like an RFC 2047 encoded word, such as `Use =?utf-8?q?x?= in your filter`, is shown as written. Mail clients used to decode it and show `Use x in your filter`.
+- Placeholder values in `list_unsubscribe` are percent-encoded, so `ann+news@example.org` no longer reaches the unsubscribe page as `ann news@example.org`, and a value such as `1>, <mailto:attacker@example.org>` can no longer add a URI to the header. A placeholder right after `<` or `<mailto:` still holds a whole URL or address, and a row whose value adds a URI fails validation.
 
 ### Changed
 - Attachments with an extension outside the tool's table, such as `.c` or `.py`, are sent as `application/octet-stream`. Their type used to come from Python's own table, which differs between Python releases. The table gains `.js`, `.css`, `.yaml`, `.toml`, fonts, and more audio and video types.
@@ -66,6 +68,7 @@
 - The tests send through a local SMTP server (aiosmtpd), including STARTTLS and implicit TLS with a test certificate authority. The `dev` extra installs aiosmtpd, hypothesis and trustme.
 - The `dev` extra pins ruff and adds mypy. CI type-checks the package and the examples with `mypy --strict` and fails below 90% branch coverage.
 - CI runs on Python 3.15, and on Windows and macOS with the oldest and newest supported versions.
+- `list_unsubscribe` (`--list-unsubscribe`) accepts only `https:` and `http:` links with a host name and `mailto:` addresses, each in angle brackets. A template value without angle brackets fails validation once, with a hint to write `<https://...>`, instead of once per row. A value that is one placeholder holding a whole bracketed header (`"{unsub}"` with `<https://...>` in the cell) no longer works; write `<{unsub_url}>` with the bare URL in the cell. One-click unsubscribe checks for an `https:` link by its scheme.
 
 ### Removed
 - `tests/test_merge.py`, the 0.1 test file that could not be imported, and the settings that skipped it.

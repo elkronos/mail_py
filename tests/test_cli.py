@@ -243,3 +243,22 @@ def test_envelope_from_option(files, fake_smtp, option):
     assert main(_send_args(files, "--no-log", option, "bounces@example.org")) == 0
     assert [e[0] for e in fake_smtp.instances[0].envelopes] == ["bounces@example.org"] * 2
     assert all(m["From"] == "t@example.org" for m in fake_smtp.instances[0].sent)
+
+
+def test_bare_list_unsubscribe_url_is_one_error(files, capsys):
+    code = main(
+        [
+            "-t",
+            str(files / "invite.txt"),
+            "-d",
+            str(files / "people.csv"),
+            "--from",
+            "t@example.org",
+            "--list-unsubscribe",
+            "https://example.org/u?id={email}",
+        ]
+    )
+    err = capsys.readouterr().err
+    assert code != 0
+    assert "write it in angle brackets: <https://example.org/u?id={email}>" in err
+    assert "row 1" not in err

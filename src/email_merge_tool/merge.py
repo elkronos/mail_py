@@ -25,13 +25,15 @@ from .data import (
     validate_recipients,
 )
 from .experiment import Assignment, assign_variants, write_assignments
-from .message import attachment_name, build_message, stamp_date, wire_bytes
+from .message import _unsubscribe_uris, attachment_name, build_message, stamp_date, wire_bytes
 from .sendlog import SendLog, _bounces, bounced_addresses, sent_addresses
 from .templates import (
     ADDRESS_HEADERS,
     Template,
     TemplateError,
     _check_header_value,
+    _fill_list_unsubscribe,
+    _list_unsubscribe_size,
     _without_fallback,
     fill,
     header_name,
@@ -240,8 +242,12 @@ def mail_merge(
         limit: Send at most this many messages this run (e.g. a daily quota).
         min_interval: Seconds to wait between send attempts, failed ones
             included (rate limiting).
-        list_unsubscribe: ``List-Unsubscribe`` header value; may contain
-            placeholders, e.g. ``"<https://example.org/unsub?id={id}>"``.
+        list_unsubscribe: ``List-Unsubscribe`` header value: one or more
+            ``<URI>`` separated by commas, each an ``https:``, ``http:`` or
+            ``mailto:`` URI. It may contain placeholders, e.g.
+            ``"<https://example.org/unsub?id={id}>"``; their values are
+            percent-encoded, except a placeholder right after ``<``, which
+            holds the URL itself (``"<{unsubscribe_url}>"``).
         one_click_unsubscribe: Add the RFC 8058 one-click header too.
         extra_headers: More headers for every message, e.g.
             ``{"Feedback-ID": "{campaign}:lab", "X-Campaign": "spring"}``;
@@ -399,6 +405,13 @@ def mail_merge(
         if sender and tpl.headers.get("From", sender) != sender:
             note = f"its From: {tpl.headers['From']!r} replaces sender={sender!r}"
             issues.append(Issue(None, "warning", note, where=f"template {tpl.name!r}"))
+        issues.extend(tpl.lint(records))
+    unsubscribe_size = 0
+    if list_unsubscribe:
+        try:
+            unsubscribe_size = _list_unsubscribe_size(list_unsubscribe)
+        except TemplateError as exc:
+            issues.insert(0, Issue(None, "error", str(exc), where="list_unsubscribe"))
     for path in attachments:
         if not Path(path).is_file():
             issues.append(Issue(None, "error", f"attachment not found: {path}"))
@@ -448,9 +461,15 @@ def mail_merge(
                 value = rendered.headers.get(name, "")
                 if value and not _valid_address_list(value):
                     raise TemplateError(f"invalid address in {name}: {value!r}")
-            unsub = fill(list_unsubscribe, record) if list_unsubscribe else None
+            unsub = _fill_list_unsubscribe(list_unsubscribe, record) if list_unsubscribe else None
             if unsub is not None:
                 _check_header_value("List-Unsubscribe", unsub)
+                uri_count = len(_unsubscribe_uris(unsub))
+                if uri_count != unsubscribe_size:
+                    raise TemplateError(
+                        f"List-Unsubscribe {unsub!r} has {uri_count} URIs, and list_unsubscribe "
+                        f"has {unsubscribe_size}: a value must not add a URI"
+                    )
             envelope = _envelope_sender(fill(envelope_from, record)) if envelope_from else None
             files = [Path(p) for p in attachments]
             if attachment_field:

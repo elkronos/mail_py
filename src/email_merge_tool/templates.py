@@ -8,6 +8,11 @@ Placeholder syntax
 * ``{field|fallback}`` uses ``fallback`` when the value is empty or only
   whitespace. The fallback is plain text: no braces, line breaks or nested
   placeholders.
+* ``{field!url}`` percent-encodes the value for use inside a link, so
+  ``ann+news@x.org`` becomes ``ann%2Bnews%40x.org``. It combines with a
+  fallback as ``{field!url|fallback}``. In a ``list_unsubscribe`` value every
+  placeholder is encoded this way, except one right after ``<`` or
+  ``<mailto:``, which holds the URL or the address itself.
 * ``{{field}}`` produces a literal ``{field}`` in the output, and
   ``{{field|fallback}}`` a literal ``{field|fallback}``.
 * Any other brace (for example CSS such as ``p { margin: 0 }``) is left alone,
@@ -25,8 +30,9 @@ import difflib
 import html
 import re
 import unicodedata
+import urllib.parse
 import warnings
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from email.header import decode_header, make_header
 from html.parser import HTMLParser
@@ -34,6 +40,7 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any
 
+from .data import Issue
 from .errors import EmailMergeError
 
 __all__ = [
@@ -50,11 +57,21 @@ __all__ = [
     "header_name",
 ]
 
-# {name} or {name|fallback}; the same in double braces is the literal text.
+# {name}, {name|fallback}, {name!url} or {name!url|fallback}; the same in
+# double braces is the literal text.
 _PLACEHOLDER = re.compile(
-    r"\{\{(?P<literal>[A-Za-z_]\w*(?:\|[^{}\r\n]*)?)\}\}"
-    r"|\{(?P<name>[A-Za-z_]\w*)(?:\|(?P<fallback>[^{}\r\n]*))?\}"
+    r"\{\{(?P<literal>[A-Za-z_]\w*(?:!url)?(?:\|[^{}\r\n]*)?)\}\}"
+    r"|\{(?P<name>[A-Za-z_]\w*)(?P<url>!url)?(?:\|(?P<fallback>[^{}\r\n]*))?\}"
 )
+
+# A web link in a template body, up to the first character that ends it in
+# text or in an HTML attribute.
+_LINK = re.compile(r"https?://[^\s\"'<>]*", re.IGNORECASE)
+
+# Characters that change what a link means when a value is inserted raw:
+# "+" reads as a space, "&" and "#" end a query parameter, "?" and "%" are
+# syntax, and whitespace or quotes end the link early.
+_URL_UNSAFE = re.compile(r"[\s\"#%&'+<>?]")
 
 #: Address headers a template may set. Each value is checked as addresses.
 ADDRESS_HEADERS = ("From", "Sender", "Reply-To", "Cc", "Bcc")
@@ -180,7 +197,7 @@ def _is_header_name(name: str) -> bool:
 def placeholders(text: str | None) -> set[str]:
     """Names of the ``{field}`` placeholders in ``text`` (escaped ``{{x}}`` excluded).
 
-    ``{field|fallback}`` counts as ``field``.
+    ``{field|fallback}`` and ``{field!url}`` count as ``field``.
     """
     if not text:
         return set()
@@ -198,26 +215,76 @@ def fill(text: str, values: Mapping[str, object], *, escape_html: bool = False) 
     """Replace ``{field}`` placeholders in ``text`` with ``values``.
 
     ``{field|fallback}`` is replaced with ``fallback`` when the value is
-    empty, ``None`` or only whitespace. With ``escape_html``, values and
-    fallbacks are HTML-escaped.
+    empty, ``None`` or only whitespace, and ``{field!url}`` with the value
+    percent-encoded (every character except letters, digits and ``_.-~``).
+    With ``escape_html``, values and fallbacks are HTML-escaped.
+
+    Raises:
+        TemplateError: if a placeholder has no entry in ``values``.
+    """
+    return _PLACEHOLDER.sub(lambda match: _substitute(match, values, escape_html=escape_html), text)
+
+
+def _substitute(match: re.Match[str], values: Mapping[str, object], *, escape_html: bool, url: bool = False) -> str:
+    """The text for one placeholder match; ``url`` percent-encodes it as ``!url`` does."""
+    literal, name, fallback = match["literal"], match["name"], match["fallback"]
+    if literal is not None:
+        return "{" + literal + "}"
+    if name not in values:
+        raise TemplateError(f"no value for placeholder {{{name}}}")
+    value = values[name]
+    value = "" if value is None else str(value)
+    if fallback is not None and not value.strip():
+        value = fallback
+    if url or match["url"]:
+        value = urllib.parse.quote(value, safe="")
+    return html.escape(value) if escape_html else value
+
+
+def _fill_list_unsubscribe(text: str, values: Mapping[str, object]) -> str:
+    """Fill a ``List-Unsubscribe`` value, percent-encoding the placeholders inside each URI.
+
+    A placeholder right after ``<`` starts the URI, so it is taken to hold the
+    URL itself (``<{unsubscribe_url}>``), and one right after ``<mailto:``
+    holds the address (``<mailto:{unsubscribe_address}>``); both are inserted
+    as they are. Every other placeholder is percent-encoded as ``{field!url}``
+    is, so a value such as ``ann+news@x.org`` or ``1>, <mailto:evil@x.org>``
+    cannot change the link or add one.
 
     Raises:
         TemplateError: if a placeholder has no entry in ``values``.
     """
 
     def repl(match: re.Match[str]) -> str:
-        literal, name, fallback = match["literal"], match["name"], match["fallback"]
-        if literal is not None:
-            return "{" + literal + "}"
-        if name not in values:
-            raise TemplateError(f"no value for placeholder {{{name}}}")
-        value = values[name]
-        value = "" if value is None else str(value)
-        if fallback is not None and not value.strip():
-            value = fallback
-        return html.escape(value) if escape_html else value
+        before = text[: match.start()]
+        raw = before.endswith("<") or before.lower().endswith("<mailto:")
+        return _substitute(match, values, escape_html=False, url=not raw)
 
     return _PLACEHOLDER.sub(repl, text)
+
+
+def _list_unsubscribe_size(text: str) -> int:
+    """The number of ``<URI>`` entries in a ``list_unsubscribe`` template.
+
+    Raises:
+        TemplateError: the template is not ``<...>`` entries separated by
+            commas, which no row could fix.
+    """
+    masked = _PLACEHOLDER.sub("x", text)
+    if re.fullmatch(r"\s*<[^<>\s]+>(?:\s*,\s*<[^<>\s]+>)*\s*", masked) is None:
+        hint = "" if masked.lstrip().startswith("<") else f"; write it in angle brackets: <{text.strip()}>"
+        raise TemplateError(f"list_unsubscribe must be one or more <URI> separated by commas, without spaces{hint}")
+    return masked.count("<")
+
+
+def _link_fields(text: str | None) -> set[str]:
+    """Placeholders inside a web link in ``text`` that are inserted without ``!url``."""
+    if not text:
+        return set()
+    found: set[str] = set()
+    for link in _LINK.finditer(text):
+        found |= {m["name"] for m in _PLACEHOLDER.finditer(link.group()) if m["name"] and not m["url"]}
+    return found
 
 
 @dataclass(frozen=True)
@@ -333,6 +400,44 @@ class Template:
         for value in self.headers.values():
             found |= placeholders(value)
         return found
+
+    def lint(self, records: Sequence[Mapping[str, object]] | None = None) -> list[Issue]:
+        """Look for likely mistakes in this template; nothing is raised.
+
+        :func:`mail_merge` runs this for every template before sending and
+        reports what it returns. With ``records``, values are checked too.
+
+        Checks:
+
+        * a placeholder inside a web link (``https://x.org/?e={email}``) whose
+          value in some record has a character that changes the link, such as
+          ``+``, ``&``, ``#`` or a space: a warning suggesting ``{email!url}``.
+
+        Returns:
+            :class:`Issue` objects with ``where`` set to ``template 'NAME'``.
+        """
+        where = f"template {self.name!r}"
+        issues: list[Issue] = []
+        if records:
+            for name in sorted(_link_fields(self.text) | _link_fields(self.html)):
+                unsafe = [
+                    (row, str(record[name]))
+                    for row, record in enumerate(records, start=1)
+                    if record.get(name) is not None and _URL_UNSAFE.search(str(record[name]))
+                ]
+                if unsafe:
+                    row, value = unsafe[0]
+                    issues.append(
+                        Issue(
+                            None,
+                            "warning",
+                            f"{{{name}}} is inside a link, and {len(unsafe)} row(s) have a value with characters "
+                            f"that change the link, such as row {row}: {value!r}; write {{{name}!url}} to "
+                            "percent-encode the value",
+                            where=where,
+                        )
+                    )
+        return issues
 
     @property
     def _fields_without_fallback(self) -> set[str]:
