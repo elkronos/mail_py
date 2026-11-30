@@ -626,10 +626,15 @@ def _valid_address_list(value: str) -> bool:
     must pass the same rules as a recipient address, and the delivery addresses
     smtplib derives from the header must be exactly those addresses.
     """
+    return _parse_address_list(value) is not None
+
+
+def _parse_address_list(value: str) -> list[Address] | None:
+    """The addresses of a header value that :func:`_valid_address_list` accepts, or None."""
     if not value.strip() or len(value) > _MAX_HEADER_LENGTH or "\r" in value or "\n" in value:
-        return False
+        return None
     if any(unicodedata.category(ch) == "Cf" for ch in value) or _control_character(value) is not None:
-        return False
+        return None
     try:
         header = policy.default.header_factory("To", value)
         groups, defects = header.groups, header.defects
@@ -637,14 +642,82 @@ def _valid_address_list(value: str) -> bool:
         delivered = [addr for _, addr in getaddresses([str(header)])]
         header.fold(policy=policy.default)
     except Exception:  # noqa: BLE001 - the stdlib parser raises several types on odd input
-        return False
+        return None
     if any(not isinstance(d, ObsoleteHeaderDefect) for d in defects):
-        return False
+        return None
     if not addresses or any(g.display_name is not None for g in groups):
-        return False
+        return None
     if any(_address_problem(a) for a in addresses):
-        return False
-    return delivered == [a.addr_spec for a in addresses]
+        return None
+    return addresses if delivered == [a.addr_spec for a in addresses] else None
+
+
+def _split_address_list(value: str) -> tuple[list[str], bool, bool]:
+    """The entries of an address header value, split at ``,`` and ``;`` outside quotes, comments, ``<>`` and ``[]``.
+
+    Also says whether a ``;`` and a ``:`` occur outside them: an Outlook-style
+    separator, and the mark of group syntax.
+    """
+    parts: list[str] = []
+    current: list[str] = []
+    depth = 0
+    quoted = angle = bracket = escaped = semicolon = colon = False
+    for char in value:
+        if escaped:
+            escaped = False
+        elif char == "\\" and (quoted or depth):
+            escaped = True
+        elif quoted:
+            quoted = char != '"'
+        elif depth:
+            depth += {"(": 1, ")": -1}.get(char, 0)
+        elif char == '"':
+            quoted = True
+        elif char == "(":
+            depth = 1
+        elif angle:
+            angle = char != ">"
+        elif bracket:
+            bracket = char != "]"
+        elif char == "<":
+            angle = True
+        elif char == "[":
+            bracket = True
+        elif char in ",;":
+            semicolon |= char == ";"
+            parts.append("".join(current).strip())
+            current = []
+            continue
+        elif char == ":":
+            colon = True
+        current.append(char)
+    parts.append("".join(current).strip())
+    return parts, semicolon, colon
+
+
+def _address_list_value(value: str) -> tuple[str | None, str]:
+    """An address header value written as a comma-separated list, or None and what is wrong with it.
+
+    Outlook-style ``;`` separators and empty entries (``a@x.org,``) are
+    accepted when every entry is a valid address, and the value is then
+    rewritten with ``, `` between the entries; any other valid value is
+    returned unchanged.
+    """
+    parts, semicolon, colon = _split_address_list(value)
+    if colon:
+        return None, "group syntax ('Team: a@example.org;') is not supported; list the addresses separated by commas"
+    entries = [part for part in parts if part]
+    if not entries:
+        return None, "it holds no address"
+    for entry in entries:
+        address, reason = _parse_mailbox(entry)
+        if address is None:
+            hint = "; separate addresses with commas" if semicolon else ""
+            return None, f"{entry!r} is not a valid address ({reason}){hint}"
+    result = value if not semicolon and len(entries) == len(parts) else ", ".join(entries)
+    if _parse_address_list(result) is None:
+        return None, "it is not a list of valid addresses separated by commas"
+    return result, ""
 
 
 def normalize_address(value: str) -> str:

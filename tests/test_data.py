@@ -474,3 +474,21 @@ def test_address_column_by_case_or_single_column(tmp_path):
     mailish.write_text(json.dumps([{"e-mail": "di@example.org", "name": "Di"}]), encoding="utf-8")
     with pytest.raises(DataError, match=r"no 'email' column \(did you mean 'e-mail'\?\)"):
         load_address_list(mailish)
+
+
+def test_semicolon_lists():
+    from email_merge_tool.data import _address_list_value
+
+    assert _address_list_value("ann@example.org; Bo <bo@example.org>") == ("ann@example.org, Bo <bo@example.org>", "")
+    assert _address_list_value('"Lee; Ann" <lee@example.org>') == ('"Lee; Ann" <lee@example.org>', "")
+    assert _address_list_value("ann@example.org, bo@example.org") == ("ann@example.org, bo@example.org", "")
+    assert _address_list_value("ann@example.org;") == ("ann@example.org", "")
+    assert _address_list_value("ann@example.org,,bo@example.org") == ("ann@example.org, bo@example.org", "")
+    assert _address_list_value("Team: ann@example.org, bo@example.org;") == (
+        None,
+        "group syntax ('Team: a@example.org;') is not supported; list the addresses separated by commas",
+    )
+    assert _address_list_value("ann@example.org; bo at example.org") == (
+        None,
+        "'bo at example.org' is not a valid address (no @ sign); separate addresses with commas",
+    )

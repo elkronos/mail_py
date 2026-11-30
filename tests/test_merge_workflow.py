@@ -1587,3 +1587,32 @@ def test_where_keeps_each_rows_id(people):
     rows = [dict(p, pid=f"p{p['id']}") for p in people]
     report = mail_merge({"a": TPL, "b": TPL}, rows, sender=SENDER, seed=1, id_field="pid", where="dept=chem")
     assert [(r.to, r.id) for r in report.results] == [("cy@example.org", "p3"), ("di@example.org", "p4")]
+
+
+def test_semicolon_separated_cc_is_accepted(people, fake_smtp, tmp_path):
+    tpl = Template(subject="Hi", text="Hi {first_name}\n", headers={"Cc": "{advisors}"})
+    rows = [dict(people[0], advisors="lee@example.org; Dean <dean@example.org>;")]
+    report = mail_merge(tpl, rows, sender=SENDER, dry_run=False, transport=gmail(), log_path=tmp_path / "log.jsonl")
+    assert report.sent == 1
+    sent = fake_smtp.instances[0]
+    assert sent.sent[0]["Cc"] == "lee@example.org, Dean <dean@example.org>"
+    assert sent.envelopes[0][1] == ["ann@example.org", "lee@example.org", "dean@example.org"]
+    constant = Template(subject="Hi", text="Hi\n", headers={"Bcc": "audit@example.org; archive@example.org"})
+    assert (
+        mail_merge(constant, people[:1], sender=SENDER).messages[0]["Bcc"] == "audit@example.org, archive@example.org"
+    )
+
+
+def test_bad_cc_names_the_bad_part(people):
+    tpl = Template(subject="Hi", text="Hi\n", headers={"Cc": "{advisors}"})
+    rows = [dict(p, advisors="lee@example.org") for p in people]
+    rows[1]["advisors"] = "lee@example.org; dean"
+    rows[2]["advisors"] = "Advisors: lee@example.org;"
+    with pytest.raises(DataError) as caught:
+        mail_merge(tpl, rows, sender=SENDER)
+    assert [str(i) for i in caught.value.issues] == [
+        "error: row 2: invalid address in Cc: 'lee@example.org; dean': 'dean' is not a valid address (no @ sign); "
+        "separate addresses with commas",
+        "error: row 3: invalid address in Cc: 'Advisors: lee@example.org;': group syntax ('Team: a@example.org;') is "
+        "not supported; list the addresses separated by commas",
+    ]

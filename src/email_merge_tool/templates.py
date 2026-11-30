@@ -293,9 +293,9 @@ def _fill_list_unsubscribe(text: str, values: Mapping[str, object]) -> str:
 
 
 def _address_entries(text: str) -> list[str]:
-    """Split an address header template at the commas between its entries.
+    """Split an address header template at the commas (or Outlook-style semicolons) between its entries.
 
-    Commas inside ``"..."``, ``(...)`` and ``<...>`` do not split, and
+    Separators inside ``"..."``, ``(...)`` and ``<...>`` do not split, and
     placeholders are taken as a whole, so their values cannot add an entry.
     """
     entries: list[str] = []
@@ -324,7 +324,7 @@ def _address_entries(text: str) -> list[str]:
             angle = True
         elif char == ">":
             angle = False
-        elif char == "," and not angle:
+        elif char in ",;" and not angle:
             entries.append(text[start:position])
             start = position + 1
         position += 1

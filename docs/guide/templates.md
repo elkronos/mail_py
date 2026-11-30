@@ -266,7 +266,11 @@ for issue in template.lint(load_recipients("subscribers.csv")):
   entry must then be exactly one address, or the row fails validation. An
   entry that is a placeholder on its own (`Cc: {advisor_email}`) may hold
   several addresses separated by commas, and an entry that comes out empty is
-  left out.
+  left out. In `Reply-To`, `Cc` and `Bcc`, Outlook-style semicolons work as
+  separators too (`lee@example.org; dean@example.org`), in the template and in
+  the data; the message lists the addresses separated by commas. A value with
+  a part that is not an address fails its row, naming that part, and group
+  syntax (`Team: a@example.org;`) is refused.
 - **Non-ASCII:** subjects, names and bodies in any language are encoded per
   RFC 2047 and RFC 6532, and verified by a round-trip test. See
   [how messages are encoded](#how-messages-are-encoded).

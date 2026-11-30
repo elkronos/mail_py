@@ -25,6 +25,7 @@ from typing import Any, NamedTuple
 from .data import (
     DataError,
     Issue,
+    _address_list_value,
     _address_sources,
     _column_issues,
     _load_address_source,
@@ -702,10 +703,18 @@ def mail_merge(
                 for name, value in filled.items():
                     _check_header_value(name, value)
                 rendered = dataclasses.replace(rendered, headers={**rendered.headers, **filled})
+            listed: dict[str, str] = {}  # Reply-To, Cc and Bcc as comma-separated lists
             for name in ADDRESS_HEADERS:
                 value = rendered.headers.get(name, "")
-                if value and not _valid_address_list(value):
+                if value and name in _LIST_HEADERS:
+                    fixed, problem = _address_list_value(value)
+                    if fixed is None:
+                        raise TemplateError(f"invalid address in {name}: {value!r}: {problem}")
+                    listed[name] = fixed
+                elif value and not _valid_address_list(value):
                     raise TemplateError(f"invalid address in {name}: {value!r}")
+            if any(listed[name] != rendered.headers[name] for name in listed):
+                rendered = dataclasses.replace(rendered, headers={**rendered.headers, **listed})
             unsub = _fill_list_unsubscribe(list_unsubscribe, record) if list_unsubscribe else None
             if unsub is not None:
                 _check_header_value("List-Unsubscribe", unsub)
@@ -1249,6 +1258,9 @@ def _source_warnings(sources: Mapping[str, set[str]], keys: Collection[str], pur
         issues.append(Issue(None, "warning", note, where=f"{purpose} list"))
     return issues
 
+
+#: Address headers that may list several addresses, separated by commas or semicolons.
+_LIST_HEADERS = ("Reply-To", "Cc", "Bcc")
 
 #: The reason a row `where` leaves out has, for the checks that still cover it.
 _LEFT_OUT = "left out by where"
