@@ -11,8 +11,18 @@ venv/
 .coverage
 htmlcov/
 
-# Output of the examples and of dry runs
+# Output of the examples and of dry runs: personal data
 outbox*/
 *.eml
 *.jsonl
 examples/**/assignments.csv
+/assignments.csv
+
+# Secrets and local tool state
+.env
+.env.*
+.hypothesis/
+.mypy_cache/
+.tox/
+.nox/
+coverage.xml

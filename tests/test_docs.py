@@ -131,7 +131,7 @@ def test_every_option_is_documented_in_cli_page():
 def test_snippet_includes_resolve(page):
     for number, line in enumerate(page.read_text(encoding="utf-8").splitlines(), 1):
         stripped = line.strip()
-        if "--8<--" in stripped or re.search(r"--8\s*<\s*--", stripped):
+        if re.match(r"--8\s*<\s*--", stripped):  # pymdownx.snippets reads a marker only on its own line
             match = INCLUDE.match(stripped)
             assert match, f"line {number}: malformed snippet marker {stripped!r} (did a formatter rewrite it?)"
             assert (ROOT / match["path"]).is_file(), f"line {number}: {match['path']} does not exist"

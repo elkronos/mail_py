@@ -85,9 +85,10 @@ email-merge -t generic.txt -t personalized.txt -d panel.csv --from lab@example.o
 
 ## Examples
 
-[`examples/`](https://github.com/elkronos/mail_py/tree/main/examples) has three runnable, offline projects: a quick start,
-an HTML newsletter with unsubscribe headers, and a complete survey experiment
-(randomize, remind, analyze).
+[`examples/`](https://github.com/elkronos/mail_py/tree/main/examples) has
+three runnable, offline projects: a quick start, an HTML newsletter with
+unsubscribe headers, and a complete survey experiment (randomize, remind,
+analyze).
 
 ## Development
 
@@ -100,8 +101,17 @@ mkdocs build --strict
 mkdocs serve         # documentation at http://127.0.0.1:8000
 ```
 
+See [CONTRIBUTING.md](https://github.com/elkronos/mail_py/blob/main/CONTRIBUTING.md) for the
+other checks CI runs, the test harnesses and how releases are made.
+
 The [code review](https://elkronos.github.io/mail_py/review/) documents the
 problems found in v0.1 and how v0.2 fixes them.
+
+## Security
+
+Report vulnerabilities privately, as the
+[security policy](https://github.com/elkronos/mail_py/security/policy) describes,
+not in a public issue.
 
 ## License
 

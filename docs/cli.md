@@ -73,18 +73,18 @@ email-merge -t invite.txt -d people.csv --from me@gmail.com --service gmail \
     --send --log invite.jsonl --limit 450      # add --resume from the second day on
 
 # Institutional relay on port 25 without a login; the relay must offer STARTTLS
-email-merge -t invite.txt -d people.csv --from me@uni.edu --host smtp.uni.edu --port 25 --no-auth \
+email-merge -t invite.txt -d people.csv --from me@example.edu --host smtp.example.edu --port 25 --no-auth \
     --send --log invite.jsonl
 
 # A relay on a network you trust that offers no TLS (port 25 by default; nothing is encrypted)
-email-merge -t invite.txt -d people.csv --from me@uni.edu --host relay.lab.local --security none --no-auth \
+email-merge -t invite.txt -d people.csv --from me@example.edu --host relay.lab.local --security none --no-auth \
     --send --log invite.jsonl
 
 # Two-arm experiment stratified by department, 2:1 allocation
-email-merge -t long.txt -t short.txt -d panel.csv --from me@uni.edu \
+email-merge -t long.txt -t short.txt -d panel.csv --from me@example.edu \
     --seed 7 --strata department --weights 2,1 --assignments assign.csv
 
 # Reminder to non-responders, with a certificate attached per person
-email-merge -t reminder.txt -d panel.csv --from me@uni.edu --exclude responded.txt \
+email-merge -t reminder.txt -d panel.csv --from me@example.edu --exclude responded.txt \
     --attachment-field certificate_path
 ```

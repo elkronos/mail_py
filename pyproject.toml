@@ -42,6 +42,7 @@ Documentation = "https://elkronos.github.io/mail_py/"
 Source = "https://github.com/elkronos/mail_py"
 Issues = "https://github.com/elkronos/mail_py/issues"
 Changelog = "https://elkronos.github.io/mail_py/changelog/"
+Security = "https://github.com/elkronos/mail_py/security/policy"
 
 [tool.hatch.version]
 path = "src/email_merge_tool/__init__.py"
@@ -50,7 +51,7 @@ path = "src/email_merge_tool/__init__.py"
 packages = ["src/email_merge_tool"]
 
 [tool.hatch.build.targets.sdist]
-include = ["src", "tests", "docs", "examples", "README.md", "LICENSE", "CHANGELOG.md", "mkdocs.yml"]
+include = ["src", "tests", "docs", "examples", "README.md", "LICENSE", "CHANGELOG.md", "CONTRIBUTING.md", "SECURITY.md", "mkdocs.yml"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

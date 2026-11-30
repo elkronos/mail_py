@@ -1,0 +1,31 @@
+name: Feature request
+description: Something the tool should do that it does not.
+labels: [enhancement]
+body:
+  - type: markdown
+    attributes:
+      value: Do not post real addresses, passwords, tokens or message bodies; use example.org addresses.
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem
+      description: What you are trying to do, and what gets in the way.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposal
+      description: The option, function or behavior you have in mind.
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives
+      description: Workarounds or other tools you have tried.
+  - type: checkboxes
+    id: redacted
+    attributes:
+      label: Personal data
+      options:
+        - label: I removed real addresses, names, passwords and message bodies from this request.
+          required: true

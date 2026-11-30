@@ -17,6 +17,7 @@
 - New base class `EmailMergeError` for every exception the package defines. `DataError` and `TemplateError` are still `ValueError`s.
 - New `TransportError` (a `FatalSendError`): an exception from a transport that is not one of the send errors stops the run with it, keeps the original as `__cause__`, and logs the message being sent as `uncertain`. Such exceptions used to escape unlogged and without the report.
 - Tags `vX.Y.Z` are built, tested and published to PyPI by the Release workflow, with attestations and a GitHub release whose notes come from this file.
+- SECURITY.md says how to report a vulnerability privately; CONTRIBUTING.md covers setup, checks, docs and releases; issue templates ask reporters to remove addresses and passwords.
 
 ### Fixed
 - A provider's response returned by a transport's `send`, such as `{"id": "prov-123"}`, no longer counts as refused recipients; it used to be logged as "some recipients refused".
