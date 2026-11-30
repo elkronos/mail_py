@@ -862,3 +862,19 @@ def test_a_retried_row_warns_that_its_cc_gets_the_message_again(server, people, 
     assert [i.message for i in preview.issues if "again" in i.message] == [
         "advisor@example.org (Cc of row 1) already received this message and will get it again"
     ]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="SIGTERM to a child process")
+def test_sigterm_finishes_the_message_in_flight(server, tmp_path):
+    import signal
+
+    log = tmp_path / "log.jsonl"
+    server.data_delay = 1.5  # ann's message is on the server; its reply comes after the signal
+    run = _cli(tmp_path, server, log, "--send", "--yes")
+    _wait_for(lambda: server.count("DATA") == 1)
+    run.send_signal(signal.SIGTERM)
+    out, err = run.communicate(timeout=30)
+    assert run.returncode == 143, err
+    assert "Stopped by SIGTERM after 1 of 2 recipient(s): sent: 1." in err and "--resume" in err
+    assert [(r["to"], r["status"]) for r in read_log(log)] == [("ann@example.org", "sent")]
+    assert server.commands.count(("MAIL", "team@example.org")) == 1  # bo was never started

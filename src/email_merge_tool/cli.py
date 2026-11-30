@@ -5,17 +5,22 @@ from __future__ import annotations
 import argparse
 import getpass
 import os
+import shlex
+import signal
+import subprocess
 import sys
+import threading
 from collections.abc import Sequence
 from email.utils import parseaddr
 from pathlib import Path
+from typing import Any
 
 from . import __version__
 from .data import DataError
 from .merge import MergeReport, Result, mail_merge
 from .sendlog import _scan
 from .templates import TemplateError, load_template
-from .transport import PRESETS, FatalSendError, SMTPConfig, SMTPTransport
+from .transport import PRESETS, FatalSendError, RunStoppedError, SMTPConfig, SMTPTransport
 
 PASSWORD_ENV = "EMAIL_MERGE_PASSWORD"  # noqa: S105 (a variable name, not a secret)
 
@@ -225,6 +230,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.max_size < 0:
         parser.error("--max-size must be 0 (no limit) or more")
     sending = False
+    stop = _StopOnSignal()
     try:
         if args.html and len(args.html) != len(args.template):
             raise TemplateError("give --html once for each --template (same order)")
@@ -276,17 +282,20 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 1
         interval = 60.0 / args.rate if args.rate and args.rate > 0 else 0.0
         total = len(preview.results)
+        transport = _transport(args)
         sending = True
-        report = mail_merge(
-            templates,
-            args.data,
-            dry_run=False,
-            transport=_transport(args),
-            min_interval=interval,
-            progress=_print_progress,
-            max_consecutive_failures=args.max_failures,
-            **common,
-        )
+        with stop:
+            report = mail_merge(
+                templates,
+                args.data,
+                dry_run=False,
+                transport=transport,
+                min_interval=interval,
+                progress=lambda result: _print_progress(result),
+                max_consecutive_failures=args.max_failures,
+                should_stop=stop,
+                **common,
+            )
         print(f"\nDone: {report.summary()}.")
         if report.uncertain:
             kept = "They are logged as 'uncertain', and --resume will not send them again." if args.log else ""
@@ -305,6 +314,16 @@ def main(argv: Sequence[str] | None = None) -> int:
     except DataError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
+    except RunStoppedError as exc:
+        name = signal.Signals(stop.signum).name if stop.signum is not None else "request"
+        results = exc.report.results if exc.report is not None else []
+        if not results:
+            print(f"Stopped by {name}. Nothing was sent.", file=sys.stderr)
+        else:
+            summary = exc.report.summary() if exc.report is not None else ""
+            print(f"Stopped by {name} after {len(results)} of {total} recipient(s): {summary}.", file=sys.stderr)
+            print(_resume_command(args, argv), file=sys.stderr)
+        return _exit_code(stop.signum)
     except FatalSendError as exc:
         print(f"error: {exc}", file=sys.stderr)
         if sending and exc.report is not None and not exc.report.results:
@@ -319,7 +338,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"error: {exc}", file=sys.stderr)
         return 2
     except KeyboardInterrupt:
-        print(f"\nInterrupted. {_resume_advice(args)}", file=sys.stderr)
+        if sending:
+            print(f"\nInterrupted. {_resume_command(args, argv)}", file=sys.stderr)
+        else:
+            print("\nInterrupted; nothing was sent.", file=sys.stderr)
         return 130
 
 
@@ -330,6 +352,71 @@ def _skip_reasons(report: MergeReport) -> str:
         if result.status == "skipped":
             reasons[result.detail] = reasons.get(result.detail, 0) + 1
     return f" ({', '.join(f'{detail}: {n}' for detail, n in reasons.items())})" if reasons else ""
+
+
+class _StopOnSignal:
+    """Stop a run between two messages on the first SIGINT, SIGTERM, SIGHUP or SIGBREAK; at once on a second.
+
+    Used as ``should_stop``: calling it says whether a signal came. The
+    handlers are installed only in the main thread and only while the
+    context is entered, and the previous ones are put back on exit.
+    """
+
+    def __init__(self) -> None:
+        self.signum: int | None = None
+        self._previous: dict[int, Any] = {}
+
+    def __enter__(self) -> _StopOnSignal:
+        if threading.current_thread() is not threading.main_thread():
+            return self
+        for name in ("SIGINT", "SIGTERM", "SIGHUP", "SIGBREAK"):
+            signum = getattr(signal, name, None)
+            if signum is None:
+                continue
+            try:
+                self._previous[signum] = signal.signal(signum, self._handle)
+            except (OSError, ValueError):
+                pass
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        for signum, handler in self._previous.items():
+            try:
+                signal.signal(signum, handler if handler is not None else signal.SIG_DFL)
+            except (OSError, ValueError):
+                pass
+        self._previous.clear()
+
+    def _handle(self, signum: int, frame: object) -> None:
+        if self.signum is not None:
+            raise KeyboardInterrupt  # the second signal: stop now; the message in flight is logged
+        self.signum = signum
+        try:
+            os.write(2, b"\nStopping after the current message; press Ctrl-C again to stop at once.\n")
+        except OSError:
+            pass
+
+    def __call__(self) -> bool:
+        return self.signum is not None
+
+
+def _exit_code(signum: int | None) -> int:
+    """128 plus the signal number, as shells report it: 130 for Ctrl-C (and Ctrl-Break), 143 for SIGTERM."""
+    if signum is None or signum in {getattr(signal, "SIGINT", None), getattr(signal, "SIGBREAK", None)}:
+        return 130
+    return 128 + signum
+
+
+def _resume_command(args: argparse.Namespace, argv: Sequence[str] | None) -> str:
+    """How to continue: the same command with --resume, or why a run without a log cannot."""
+    if args.no_log:
+        return _resume_advice(args)
+    words = list(sys.argv[1:] if argv is None else argv)
+    if "--resume" not in words:
+        words.append("--resume")
+    words.insert(0, "email-merge")
+    line = subprocess.list2cmdline(words) if sys.platform == "win32" else shlex.join(words)
+    return f"To continue, run the same command with --resume:\n  {line}"
 
 
 def _resume_advice(args: argparse.Namespace) -> str:

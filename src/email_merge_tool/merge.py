@@ -56,6 +56,7 @@ from .transport import (
     DryRunTransport,
     FatalSendError,
     PermanentSendError,
+    RunStoppedError,
     Transport,
     TransportError,
     UncertainSendError,
@@ -208,6 +209,7 @@ def mail_merge(
     output_dir: str | Path | None = None,
     progress: Callable[[Result], None] | None = None,
     max_consecutive_failures: int = 5,
+    should_stop: Callable[[], bool] | None = None,
 ) -> MergeReport:
     """Validate recipients against the template(s) and send one message each.
 
@@ -308,6 +310,11 @@ def mail_merge(
             again. Many
             failures in a row usually mean a problem with the account or
             the server, which every remaining message would meet too.
+        should_stop: Called before each row and after each wait between
+            messages; when it returns true, the run stops there with
+            :class:`RunStoppedError`. The message being sent always
+            finishes and is logged first. The command line passes a
+            function that a first Ctrl-C (or SIGTERM, SIGHUP) sets.
 
     Returns:
         A :class:`MergeReport`.
@@ -327,6 +334,8 @@ def mail_merge(
         TransportError: the transport raised another exception (the
             original is ``__cause__``). It is a :class:`FatalSendError` with
             ``report`` too; the message being sent is logged ``uncertain``.
+        RunStoppedError: ``should_stop`` asked the run to stop. It is a
+            :class:`FatalSendError` with ``report``; resume continues.
     """
     seed = _coerce_seed(seed)
     tpls = _as_templates(templates)
@@ -705,6 +714,7 @@ def mail_merge(
             logger.warning("%s", oversized)
             report.issues.append(oversized)
         for planned_row in planned:
+            _check_stop(should_stop, report, planned)
             to, envelope = planned_row.to, planned_row.envelope
             message = _message_of(planned_row)
             variant_label = _label(planned_row, tpls)
@@ -720,6 +730,7 @@ def mail_merge(
             else:
                 if attempted and min_interval and not dry_run:
                     time.sleep(min_interval)
+                    _check_stop(should_stop, report, planned)
                 attempted += 1
                 message_id = str(message["Message-ID"])
                 if log is not None:  # on disk before the message goes out, so a crash leaves a trace
@@ -794,6 +805,12 @@ def mail_merge(
                 _end_run(log, run_id, report, stopped)
                 log.close()
     return report
+
+
+def _check_stop(should_stop: Callable[[], bool] | None, report: MergeReport, planned: Sequence[_Planned]) -> None:
+    """Raise RunStoppedError when ``should_stop`` asks the run to stop."""
+    if should_stop is not None and should_stop():
+        raise RunStoppedError(f"stopped on request after {len(report.results)} of {len(planned)} recipient(s)")
 
 
 def _error_reply(exc: BaseException) -> tuple[int | None, str]:

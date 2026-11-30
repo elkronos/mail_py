@@ -73,8 +73,9 @@ unencrypted.
   as needed, but only until the whole message has been written to the
   server. If the connection drops after that, or the reply is cut short or
   garbled, the server may already have the message, so it is logged as
-  `uncertain` and not sent again. Pressing Ctrl-C while waiting for that reply
-  logs it as `uncertain` too. A clear 4xx reply means the server did not
+  `uncertain` and not sent again. The first Ctrl-C (or SIGTERM) lets the
+  message in flight finish and stops before the next one; a second Ctrl-C
+  while waiting for that reply logs it as `uncertain` too. A clear 4xx reply means the server did not
   take the message, so it is retried. The tool waits up to 10 minutes for the
   server's reply to the message content (RFC 5321).
 - **Permanent** failures for one recipient (5xx) are recorded as `failed`, and

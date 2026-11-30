@@ -35,6 +35,7 @@ __all__ = [
     "FatalSendError",
     "AccountRefusedError",
     "TransportError",
+    "RunStoppedError",
 ]
 
 logger = logging.getLogger(__name__)
@@ -94,6 +95,14 @@ class TransportError(FatalSendError):
     the original exception is its ``__cause__``. The message being sent is
     logged ``uncertain``, because the transport may have sent it before it
     failed.
+    """
+
+
+class RunStoppedError(FatalSendError):
+    """The run stopped because ``should_stop`` asked it to, between two messages.
+
+    The message being sent when the request came was finished and logged
+    first. ``report`` holds the results up to the stop; resume continues.
     """
 
 

@@ -62,7 +62,18 @@ or an interactive prompt.
 | 0 | Success (a dry run, or every message sent) |
 | 1 | Some messages failed, bounced or are `uncertain`, or you declined the confirmation |
 | 2 | Validation, template or connection error (nothing was sent by this invocation, or it stopped early; it prints how far it got, and the log has the details) |
-| 130 | Interrupted with Ctrl-C (re-run with `--resume`) |
+| 129 | Stopped by SIGHUP (the terminal closed) after the message in flight; re-run with `--resume` |
+| 130 | Stopped with Ctrl-C (SIGINT, or Ctrl-Break on Windows); re-run with `--resume` |
+| 143 | Stopped by SIGTERM (`kill`, a service manager) after the message in flight; re-run with `--resume` |
+
+## Stopping a run
+
+Press Ctrl-C once while a run sends, or send it SIGTERM, and it stops after
+the message in flight: that message finishes, its outcome is logged, and the
+command prints how far it got and the command that continues, the same one
+with `--resume`. A second Ctrl-C stops at once; the message being sent is
+then logged as `failed` if nothing went out to its `To` address, or as
+`uncertain` otherwise.
 
 ## Recipes
 

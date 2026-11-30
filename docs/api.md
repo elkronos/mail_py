@@ -72,6 +72,8 @@ Everything below can be imported from `email_merge_tool`.
 
 ::: email_merge_tool.TransportError
 
+::: email_merge_tool.RunStoppedError
+
 ::: email_merge_tool.EmailMergeError
 
 ## Send log

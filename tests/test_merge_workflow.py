@@ -1273,3 +1273,26 @@ def test_daily_limit_counts_the_last_24_hours_with_cc(people, fake_smtp, tmp_pat
 def test_daily_limit_needs_a_log(people):
     with pytest.raises(ValueError, match="daily_limit needs log_path"):
         mail_merge(TPL, people, sender=SENDER, daily_limit=10)
+
+
+def test_should_stop_ends_the_run_between_messages(people, fake_smtp, tmp_path):
+    from email_merge_tool import RunStoppedError
+
+    log = tmp_path / "log.jsonl"
+    asked = []
+    with pytest.raises(RunStoppedError, match="stopped on request after 1 of 4 recipient") as info:
+        mail_merge(
+            TPL,
+            people,
+            sender=SENDER,
+            dry_run=False,
+            transport=gmail(),
+            log_path=log,
+            progress=asked.append,
+            should_stop=lambda: bool(asked),
+        )
+    assert [(r.to, r.status) for r in info.value.report.results] == [("ann@example.org", "sent")]
+    end = list(read_log(log, all_records=True))[-1]
+    assert end["type"] == "run_end" and end["stopped"].startswith("stopped on request")
+    again = mail_merge(TPL, people, sender=SENDER, dry_run=False, transport=gmail(), log_path=log, resume=True)
+    assert [r.status for r in again.results] == ["skipped", "sent", "sent", "sent"]

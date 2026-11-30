@@ -44,6 +44,7 @@ from .transport import (  # noqa: E402
     DryRunTransport,
     FatalSendError,
     PermanentSendError,
+    RunStoppedError,
     SMTPConfig,
     SMTPTransport,
     Transport,
@@ -89,6 +90,7 @@ __all__ = [
     "FatalSendError",
     "AccountRefusedError",
     "TransportError",
+    "RunStoppedError",
     "Transport",
     "EmailMergeError",
 ]

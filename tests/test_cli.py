@@ -1,4 +1,6 @@
+import signal
 import smtplib
+import sys
 
 import pytest
 
@@ -305,3 +307,60 @@ def test_daily_limit_needs_a_log(files, capsys):
         main(_send_args(files, "--no-log", "--daily-limit", "100"))
     assert info.value.code == 2
     assert "--daily-limit needs --log" in capsys.readouterr().err
+
+
+posix = pytest.mark.skipif(not hasattr(signal, "SIGTERM") or sys.platform == "win32", reason="POSIX signals")
+
+
+@posix
+def test_sigterm_stops_after_the_current_message(files, fake_smtp, capfd, monkeypatch):
+    from email_merge_tool import cli, read_log
+
+    log = files / "sent.jsonl"
+    show = cli._print_progress
+
+    def then_terminate(result, **kwargs):
+        show(result, **kwargs)
+        signal.raise_signal(signal.SIGTERM)
+
+    monkeypatch.setattr(cli, "_print_progress", then_terminate)
+    before = signal.getsignal(signal.SIGTERM)
+    assert main(_send_args(files, "--log", str(log))) == 143
+    err = capfd.readouterr().err  # the signal handler writes to file descriptor 2
+    assert "Stopping after the current message" in err
+    assert "Stopped by SIGTERM after 1 of 2 recipient(s): sent: 1." in err
+    assert err.rstrip().endswith("--log " + str(log) + " --resume")
+    assert [r["to"] for r in read_log(log)] == ["ann@example.org"]
+    assert [r.get("type") for r in read_log(log, all_records=True)][-1] == "run_end"
+    assert fake_smtp.instances[0].closed and signal.getsignal(signal.SIGTERM) == before
+
+
+@posix
+def test_a_second_ctrl_c_stops_at_once_and_logs_the_message(files, fake_smtp, capsys, monkeypatch):
+    from email_merge_tool import SMTPTransport, read_log
+
+    log = files / "sent.jsonl"
+    send = SMTPTransport.send
+
+    def interrupted_twice(self, message, **kwargs):
+        signal.raise_signal(signal.SIGINT)
+        signal.raise_signal(signal.SIGINT)
+        return send(self, message, **kwargs)
+
+    monkeypatch.setattr(SMTPTransport, "send", interrupted_twice)
+    assert main(_send_args(files, "--log", str(log))) == 130
+    assert [(r["to"], r["status"], r["detail"]) for r in read_log(log)] == [
+        ("ann@example.org", "failed", "interrupted before the message was sent")
+    ]
+    assert "--resume" in capsys.readouterr().err
+    assert fake_smtp.instances[0].sent == []
+
+
+def test_ctrl_c_before_sending_says_nothing_was_sent(files, capsys, monkeypatch):
+    def interrupt(prompt):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr("builtins.input", interrupt)
+    send = [a for a in _send_args(files, "--log", str(files / "sent.jsonl")) if a != "--yes"]
+    assert main(send) == 130
+    assert capsys.readouterr().err.endswith("Interrupted; nothing was sent.\n")
