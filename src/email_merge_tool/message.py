@@ -362,13 +362,14 @@ def _extra_header(name: str, value: str) -> str | BaseHeader:
 
     An ASCII value is written as given, folded only at its spaces, because
     providers read these headers as plain tokens and the email package would
-    RFC 2047-encode a long one. Other values are RFC 2047 encoded words
+    RFC 2047-encode a long one. A fold goes before the first space of a run,
+    so the run survives unfolding. Other values are RFC 2047 encoded words
     written by the tool, as for a non-ASCII subject.
     """
     if any(unicodedata.category(c) == "Cc" for c in value):
         raise ValueError(f"the {name} header contains a control character: {value!r}")
     if value.isascii():
-        return _verbatim_header(name, value.split())
+        return _verbatim_header(name, re.split(r"(?<! ) ", value.strip()))
     return _verbatim_header(name, _encoded_words(value.strip(), _LINE_LENGTH - len(name) - 2))
 
 
@@ -456,7 +457,9 @@ def build_message(
     for name in ("Cc", "Bcc", "Reply-To"):
         if rendered.headers.get(name):
             msg[name] = _address_header(name, rendered.headers[name])
-    msg["Subject"] = rendered.subject if rendered.subject.isascii() else _encoded_subject(rendered.subject)
+    subject = rendered.subject
+    # Text that looks like an encoded word is encoded too, so it is shown as written.
+    msg["Subject"] = subject if subject.isascii() and "=?" not in subject else _encoded_subject(subject)
     msg["Date"] = format_datetime(_now())
     msg["Message-ID"] = message_id(mailbox.domain)
     if list_unsubscribe:

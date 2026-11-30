@@ -263,6 +263,14 @@ def test_non_ascii_address_keeps_utf8_headers():
     assert "Zoë <ann@münchen.de>".encode() in wire_bytes(message)
 
 
+def test_subject_with_encoded_word_text_is_shown_literally():
+    subject = "Use =?utf-8?q?x?= in your filter"
+    message = build_message(RenderedMessage("ann@example.org", subject, "x\n"), sender=SENDER)
+    wire = wire_bytes(message)
+    assert str(message["Subject"]) == subject
+    assert message_from_bytes(wire, policy=policy.default)["Subject"] == subject
+
+
 def test_long_subjects_round_trip_within_the_line_limit():
     for subject in [
         "Grüße " * 40,
@@ -560,6 +568,20 @@ def test_headers_the_tool_owns_are_refused(tmp_path, name, reason):
     path.write_text(f"Subject: s\n{name}: x\n\nbody\n", encoding="utf-8")
     with pytest.raises(TemplateError, match=f"line 2: .*{re.escape(reason)}"):
         load_template(path)
+
+
+def test_extra_header_keeps_runs_of_spaces():
+    long_value = "  ".join(f"word{i:02d}" for i in range(28))
+    assert len(long_value) > 200
+    message = build_message(
+        rendered(**{"X-Campaign": "spring  2026   lab", "X-Long": long_value}),
+        sender=SENDER,
+    )
+    wire = wire_bytes(message)
+    assert b"\r\nX-Campaign: spring  2026   lab\r\n" in wire
+    lines = header_lines(wire, "X-Long")
+    assert len(lines) > 1 and all(len(line) <= 76 and line.strip() for line in lines)
+    assert b"".join(lines).decode("ascii") == "X-Long: " + long_value
 
 
 def test_extra_headers_for_every_message(people, tmp_path):

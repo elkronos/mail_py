@@ -149,7 +149,9 @@ library, whose choices differ between Python versions.
   encoding gives the same bytes on every version. When an address itself is
   non-ASCII and the message needs SMTPUTF8, the address headers are written as
   UTF-8 instead.
-  ASCII subjects are written as they are.
+  ASCII subjects are folded at spaces. A word too long for one line, such as
+  a long link, is written as an RFC 2047 encoded word, which mail clients show
+  unchanged.
 - **List-Unsubscribe** is written exactly as given; see
   [deliverability](deliverability.md).
 
