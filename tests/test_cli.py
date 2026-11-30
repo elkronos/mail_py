@@ -262,3 +262,12 @@ def test_bare_list_unsubscribe_url_is_one_error(files, capsys):
     assert code != 0
     assert "write it in angle brackets: <https://example.org/u?id={email}>" in err
     assert "row 1" not in err
+
+
+def test_allow_literal_braces_flag(files, capsys):
+    (files / "invite.txt").write_text("Subject: Hi\n\nDear { first_name }\n", encoding="utf-8")
+    args = ["-t", str(files / "invite.txt"), "-d", str(files / "people.csv"), "--from", "t@example.org"]
+    assert main(args) != 0
+    assert "did you mean {first_name}?" in capsys.readouterr().err
+    assert main([*args, "--allow-literal-braces"]) == 0
+    assert "Dear { first_name }" in capsys.readouterr().out

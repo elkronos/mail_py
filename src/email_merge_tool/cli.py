@@ -94,6 +94,11 @@ def build_parser() -> argparse.ArgumentParser:
     g.add_argument("--attachment-field", metavar="COLUMN", help="column with per-recipient file path(s), ';'-separated")
     g.add_argument("--allow-duplicates", action="store_true", help="allow an address on several rows")
     g.add_argument(
+        "--allow-literal-braces",
+        action="store_true",
+        help="send brace text such as { name } or {{name}} as written, without the placeholder-syntax check",
+    )
+    g.add_argument(
         "--max-size",
         type=float,
         default=25.0,
@@ -233,6 +238,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             list_unsubscribe=args.list_unsubscribe,
             one_click_unsubscribe=args.one_click,
             extra_headers=_header_options(args.header),
+            allow_literal_braces=args.allow_literal_braces,
             allow_duplicates=args.allow_duplicates,
             attachments=args.attach,
             attachment_field=args.attachment_field,

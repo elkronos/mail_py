@@ -22,7 +22,10 @@ email-merge-tool deliberately keeps the template language minimal and the
 feature set focused. Choose another tool when you need:
 
 - **Template logic** (conditionals, loops, filters): `mailmerge` or `redmail`,
-  which use Jinja2.
+  which use Jinja2. To move a mailmerge or Jinja template the other way, see
+  [coming from other tools](guide/templates.md#coming-from-other-tools):
+  `{{first_name}}` becomes `{first_name}`, and validation points out
+  placeholders written in the other syntax.
 - **OAuth2 login** (for example, Microsoft 365 tenants without password SMTP,
   or the Gmail API): `redmail` with a custom SMTP setup, or a provider SDK.
 - **Inline images** embedded with `cid:` references, or charts in the message body: `redmail`.

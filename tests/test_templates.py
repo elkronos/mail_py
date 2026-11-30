@@ -302,3 +302,52 @@ def test_folded_header_line_has_a_clear_error(tmp_path):
     path.write_text("Subject: Hi\n  there\n\nbody\n", encoding="utf-8")
     with pytest.raises(TemplateError, match="line 2: headers cannot continue on the next line"):
         load_template(path)
+
+
+_NEAR = "is not a placeholder and would be sent as written; did you mean {first_name}?"
+
+
+@pytest.mark.parametrize(
+    ("body", "expected"),
+    [
+        (
+            "Dear {{first_name}},",
+            [
+                (
+                    "warning",
+                    "{{first_name}} produces the literal text '{first_name}'; write {first_name} to insert the value",
+                )
+            ],
+        ),
+        ("Dear { first_name },", [("error", "{ first_name } " + _NEAR)]),
+        ("Dear {first-name},", [("error", "{first-name} " + _NEAR)]),
+        ("Dear {First Name},", [("error", "{First Name} " + _NEAR)]),
+        ("Dear {first_name.title},", [("error", "{first_name.title} " + _NEAR)]),
+        ("Dear {first_name\u200b},", [("error", "{first_name\u200b} " + _NEAR)]),
+        ("Dear {first_name!r},", [("error", "{first_name!r} " + _NEAR)]),
+        ("Dear {{ first_name }},", [("error", "{{ first_name }} " + _NEAR)]),
+        (
+            "{% if vip %}Dear VIP{% endif %} {first_name}",
+            [("warning", "'{% if vip %}' is Jinja syntax, which this tool does not run; it is sent as written")],
+        ),
+        ("p { margin: 0 } a{color:red} .x { first_name: 1 } {first_name}", []),
+        ('{"first_name": "Ann", "id": 1}', []),
+        ("{first_name:>10} function f() { return id; }", []),
+        ("Hi {first_name|there}, {{literal}}, {email!url}", []),
+    ],
+)
+def test_lint_reports_placeholder_syntax_from_other_tools(body, expected):
+    rows = [{"email": "ann@example.org", "first_name": "Ann", "id": "1"}]
+    tpl = Template(subject="s", text=body)
+    assert [(i.severity, i.message) for i in tpl.lint(rows)] == expected
+    assert all(i.where == "template 'default'" for i in tpl.lint(rows))
+    assert tpl.lint() == [] and tpl.lint(rows, allow_literal_braces=True) == []
+
+
+def test_lint_suggests_renaming_a_column_that_is_not_a_name():
+    rows = [{"email": "ann@example.org", "First Name": "Ann"}]
+    issues = Template(subject="Hi {First Name}", text="t").lint(rows)
+    assert [i.message for i in issues] == [
+        "{First Name} is not a placeholder and would be sent as written; rename the column 'First Name' to "
+        "First_Name to use it"
+    ]

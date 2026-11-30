@@ -138,6 +138,39 @@ column (`{custom_paragraph}`) or use different templates with `variant_field`.
 This keeps templates readable by non-programmers and makes every message
 fully predictable in a dry run.
 
+## Coming from other tools
+
+Templates from mailmerge, other Jinja-based tools or GMass mostly need their
+placeholders rewritten:
+
+| Elsewhere | Here |
+| --- | --- |
+| `{{first_name}}` (mailmerge, Jinja) | `{first_name}`; `{{first_name}}` here is the literal text `{first_name}` |
+| `{{ first_name | default("there") }}` | `{first_name|there}` |
+| `{first_name|there}` (GMass) | works as written |
+| `{{ email | urlencode }}` | `{email!url}` (see [Links](#links)) |
+| `{% if ... %}`, `{% for ... %}` | no logic here: put the finished text in a column, or use [several templates](experiments.md) |
+| A column named `First Name` | rename it `First_Name` (placeholder names have no spaces) |
+
+Validation checks the subject, the bodies and the header values (and
+`extra_headers`, `list_unsubscribe` and `envelope_from`) against the column
+names:
+
+- Brace text that is not a placeholder but matches a column once spacing,
+  case, hyphens and invisible characters are ignored, such as `{ first_name }`,
+  `{{ first_name }}`, `{first-name}`, `{First Name}`, `{first_name.title}` or
+  `{first_name!r}`, is an error, because it would be sent as written. The error
+  says which placeholder to write, or which column to rename.
+- `{{first_name}}` for a column `first_name` gets a warning, since it gives the
+  literal text `{first_name}`.
+- `{% ... %}` and `{# ... #}` get a warning: Jinja code is not run and is sent
+  as written.
+
+Braces that match no column, such as CSS (`p { margin: 0 }`, `a{color:red}`)
+or JSON, are never flagged. To send brace text that does match a column as
+written, pass `allow_literal_braces=True` (`--allow-literal-braces`), which
+turns the check off.
+
 ## Safety rules applied at render time
 
 - **HTML bodies:** every substituted value is HTML-escaped (`<`, `>`, `&`,

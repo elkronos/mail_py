@@ -33,7 +33,7 @@ import re
 import unicodedata
 import urllib.parse
 import warnings
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 from email.header import decode_header, make_header
 from html.parser import HTMLParser
@@ -73,6 +73,12 @@ _LINK = re.compile(r"https?://[^\s\"'<>]*", re.IGNORECASE)
 # "+" reads as a space, "&" and "#" end a query parameter, "?" and "%" are
 # syntax, and whitespace or quotes end the link early.
 _URL_UNSAFE = re.compile(r"[\s\"#%&'+<>?]")
+
+# Brace text that may be another tool's placeholder: {x}, {{x}}, { x }, {{ x }}.
+_BRACES = re.compile(r"\{\{?[^{}\r\n]{1,80}\}\}?")
+
+# Jinja statements and comments.
+_JINJA = re.compile(r"\{%.*?%\}|\{#.*?#\}", re.DOTALL)
 
 # RFC 5322 specials: a display name holding one of these must be quoted
 # (the rule email.utils.formataddr follows).
@@ -405,6 +411,62 @@ def _list_unsubscribe_size(text: str) -> int:
     return masked.count("<")
 
 
+def _column_key(text: str) -> str:
+    """``text`` for a loose match with column names.
+
+    It is NFKC-normalized, without invisible characters, with runs of spaces
+    and ``-`` as ``_``, and casefolded.
+    """
+    text = "".join(c for c in unicodedata.normalize("NFKC", text) if unicodedata.category(c) != "Cf")
+    return re.sub(r"[\s-]+", "_", text.strip()).casefold()
+
+
+def _brace_issues(text: str | None, columns: Collection[str], where: str) -> list[Issue]:
+    """Brace text in ``text`` that looks like another tool's placeholder syntax.
+
+    ``{{first_name}}`` (a literal here, a placeholder in mailmerge and Jinja)
+    gives a warning when ``first_name`` is a column. Other brace text whose
+    name matches a column once spacing, case, hyphens and invisible
+    characters are ignored, such as ``{ first_name }``, ``{First Name}`` or
+    ``{first_name.title}``, gives an error, since it would be sent as written.
+    The name ends at the first ``|``, ``.``, ``!`` or ``[``, never at ``:``,
+    so CSS such as ``{ color: red }`` is not taken for a ``color`` column.
+    Jinja ``{% ... %}`` and ``{# ... #}`` give one warning.
+    """
+    if not text:
+        return []
+    # A column usable as a placeholder wins over one that only looks alike.
+    usable = sorted(columns, key=lambda column: (bool(re.fullmatch(r"[A-Za-z_]\w*", column)), column), reverse=True)
+    keys: dict[str, str] = {}
+    for name in usable:
+        keys.setdefault(_column_key(name), name)
+    issues: list[Issue] = []
+    jinja = _JINJA.search(text)
+    if jinja:
+        note = f"{jinja.group()!r} is Jinja syntax, which this tool does not run; it is sent as written"
+        issues.append(Issue(None, "warning", note, where=where))
+    masked = _PLACEHOLDER.sub(lambda m: "\0" * len(m.group()) if m["name"] else m.group(), text)
+    for match in _BRACES.finditer(masked):
+        token = match.group()
+        literal = _PLACEHOLDER.fullmatch(token)
+        if literal is not None and literal["literal"]:
+            if re.split(r"[!|]", literal["literal"], maxsplit=1)[0] in columns:
+                note = f"{token} produces the literal text {token[1:-1]!r}; write {token[1:-1]} to insert the value"
+                issues.append(Issue(None, "warning", note, where=where))
+            continue
+        column = keys.get(_column_key(re.split(r"[|.!\[]", token.strip("{}"), maxsplit=1)[0]))
+        if column is None:
+            continue
+        if re.fullmatch(r"[A-Za-z_]\w*", column):
+            hint = f"did you mean {{{column}}}?"
+        else:
+            name = re.sub(r"\W+", "_", column).strip("_")
+            hint = f"rename the column {column!r} to {name if re.match(r'[A-Za-z_]', name) else '_' + name} to use it"
+        note = f"{token} is not a placeholder and would be sent as written; {hint}"
+        issues.append(Issue(None, "error", note, where=where))
+    return list(dict.fromkeys(issues))
+
+
 def _link_fields(text: str | None) -> set[str]:
     """Placeholders inside a web link in ``text`` that are inserted without ``!url``."""
     if not text:
@@ -529,14 +591,23 @@ class Template:
             found |= placeholders(value)
         return found
 
-    def lint(self, records: Sequence[Mapping[str, object]] | None = None) -> list[Issue]:
+    def lint(
+        self, records: Sequence[Mapping[str, object]] | None = None, *, allow_literal_braces: bool = False
+    ) -> list[Issue]:
         """Look for likely mistakes in this template; nothing is raised.
 
         :func:`mail_merge` runs this for every template before sending and
-        reports what it returns. With ``records``, values are checked too.
+        reports what it returns: a run stops on any ``error``. With
+        ``records``, the column names and values are checked too.
 
         Checks:
 
+        * placeholder syntax from other tools, when ``records`` are given:
+          ``{ first_name }``, ``{First Name}`` or ``{first_name.title}`` for a
+          column ``first_name`` is an error, because it would be sent as
+          written; ``{{first_name}}`` (literal text here) and Jinja
+          ``{% ... %}`` are warnings. ``allow_literal_braces=True`` turns
+          this check off.
         * a placeholder inside a web link (``https://x.org/?e={email}``) whose
           value in some record has a character that changes the link, such as
           ``+``, ``&``, ``#`` or a space: a warning suggesting ``{email!url}``.
@@ -548,6 +619,10 @@ class Template:
         """
         where = f"template {self.name!r}"
         issues: list[Issue] = []
+        if records and not allow_literal_braces:
+            columns = set().union(*(record.keys() for record in records))
+            for text in (self.subject, self.text, self.html, *self.headers.values()):
+                issues += _brace_issues(text, columns, where)
         for kind, body in (("text", self.text), ("HTML", self.html)):
             first = next((line.strip() for line in (body or "").split("\n") if line.strip()), "")
             if ":" in first and _is_header_name(first.split(":", 1)[0]):

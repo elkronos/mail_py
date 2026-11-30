@@ -32,6 +32,7 @@ from .templates import (
     ADDRESS_HEADERS,
     Template,
     TemplateError,
+    _brace_issues,
     _check_header_value,
     _fill_header,
     _fill_list_unsubscribe,
@@ -186,6 +187,7 @@ def mail_merge(
     list_unsubscribe: str | None = None,
     one_click_unsubscribe: bool = False,
     extra_headers: Mapping[str, str] | None = None,
+    allow_literal_braces: bool = False,
     allow_duplicates: bool = False,
     attachments: Sequence[str | Path] = (),
     attachment_field: str | None = None,
@@ -256,6 +258,11 @@ def mail_merge(
             values may contain placeholders. The names a template may set
             are allowed (see :func:`header_name`), except ``Subject`` and
             ``From``. A header may not be set both here and in a template.
+        allow_literal_braces: Send brace text such as ``{ name }`` or
+            ``{{name}}`` as written. By default, brace text that matches a
+            column but is not a placeholder, such as ``{ first_name }`` or
+            ``{First Name}``, stops the run, and ``{{first_name}}`` and Jinja
+            ``{% ... %}`` get a warning (see :meth:`Template.lint`).
         allow_duplicates: Permit the same address on more than one row.
         attachments: Files attached to every message.
         attachment_field: Column with per-recipient file path(s), separated
@@ -404,7 +411,13 @@ def mail_merge(
         if sender and tpl.headers.get("From", sender) != sender:
             note = f"its From: {tpl.headers['From']!r} replaces sender={sender!r}"
             issues.append(Issue(None, "warning", note, where=f"template {tpl.name!r}"))
-        issues.extend(tpl.lint(records))
+        issues.extend(tpl.lint(records, allow_literal_braces=allow_literal_braces))
+    if not allow_literal_braces:
+        columns = set().union(*(record.keys() for record in records))
+        for value in extra.values():
+            issues += _brace_issues(value, columns, "extra_headers")
+        issues += _brace_issues(list_unsubscribe, columns, "list_unsubscribe")
+        issues += _brace_issues(envelope_from, columns, "envelope_from")
     unsubscribe_size = 0
     if list_unsubscribe:
         try:

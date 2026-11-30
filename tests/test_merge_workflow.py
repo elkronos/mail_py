@@ -80,6 +80,34 @@ def test_dry_run_transport_reports_a_message_it_cannot_write(people, tmp_path, m
         transport.send(report.messages[0])
 
 
+def test_near_miss_placeholder_stops_the_run(people, fake_smtp):
+    tpl = Template(subject="Hello { first_name }", text="Dear {first_name},\n")
+    with pytest.raises(DataError) as caught:
+        mail_merge(tpl, people, sender=SENDER, dry_run=False, transport=gmail())
+    assert [(i.where, i.message) for i in caught.value.issues] == [
+        (
+            "template 'default'",
+            "{ first_name } is not a placeholder and would be sent as written; did you mean {first_name}?",
+        )
+    ]
+    assert fake_smtp.instances == []
+    for options, where in [
+        ({"extra_headers": {"X-Row": "{ id }"}}, "extra_headers"),
+        ({"list_unsubscribe": "<https://example.org/u?id={id.value}>"}, "list_unsubscribe"),
+        ({"envelope_from": "bounce+{ id }@example.org"}, "envelope_from"),
+    ]:
+        with pytest.raises(DataError) as caught:
+            mail_merge(TPL, people, sender=SENDER, **options)
+        assert [(i.where, i.message.endswith("did you mean {id}?")) for i in caught.value.issues] == [(where, True)]
+
+
+def test_allow_literal_braces_sends_braces_as_written(people):
+    tpl = Template(subject="Hello", text="Code: { first_name } and {{first_name}} for {first_name}\n")
+    report = mail_merge(tpl, people, sender=SENDER, allow_literal_braces=True)
+    assert report.issues == []
+    assert report.messages[0].get_content() == "Code: { first_name } and {first_name} for Ann\n"
+
+
 def test_validation_happens_before_any_send(people, fake_smtp):
     rows = [*people, {"email": "not-an-address", "first_name": "X", "dept": "d", "id": "9"}]
     with pytest.raises(DataError) as info:
