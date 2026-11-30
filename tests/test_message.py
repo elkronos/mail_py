@@ -35,6 +35,7 @@ from email_merge_tool.message import (
     wire_bytes,
 )
 from email_merge_tool.templates import RenderedMessage
+from email_merge_tool.transport import _envelope
 
 SENDER = "Study Team <team@example.org>"
 TPL = Template(subject="Hello {first_name}", text="Dear {first_name},\nWelcome.\n")
@@ -223,6 +224,43 @@ def test_non_ascii_subject_survives_folding_on_every_version():
         b" =?utf-8?b?dGF0aW9uIGxhYiDkvaDlpb0gb3BlbiBsYWIgb3BlbiBab8OrIOS9oOWlvQ==?=",
     ]
     assert message_from_bytes(wire, policy=policy.default)["Subject"] == subject
+
+
+def test_non_ascii_display_names_keep_their_spaces():
+    # Python 3.10 to 3.12 fold these as "...RéunionGénérale..." when left to the standard library.
+    name = "Café Zoë – Équipe Été 2026 Réunion Générale Société Française Électricité"
+    cc = 'Zoë Müller <a@example.org>, "Lee, Ann" <b@example.org>'
+    org = "Société Française d'Électricité – Département Recherche et Développement 2026, équipe  Été"
+    message = build_message(
+        RenderedMessage("ann@example.org", "Hi", "x\n", headers={"Cc": cc, "Organization": org}),
+        sender=f'"{name}" <z@example.org>',
+    )
+    wire = wire_bytes(message)
+    assert header_lines(wire, "From") == [
+        b"From: =?utf-8?b?Q2Fmw6kgWm/DqyDigJMgw4lxdWlwZSDDiXTDqSAyMDI2IFLDqXVuaW9u?=",
+        b" =?utf-8?b?IEfDqW7DqXJhbGUgU29jacOpdMOpIEZyYW7Dp2Fpc2Ugw4lsZWN0cmljaXQ=?=",
+        b" =?utf-8?b?w6k=?= <z@example.org>",
+    ]
+    for header, expected in [("From", f"{name} <z@example.org>"), ("Cc", cc), ("Organization", org)]:
+        lines = header_lines(wire, header)
+        assert all(len(line) <= 76 for line in lines)
+        value = b"".join(lines).decode("ascii").split(": ", 1)[1]
+        assert str(make_header(decode_header(value))) == expected
+    assert str(message["From"]) == f"{name} <z@example.org>"
+    assert message["From"].addresses[0].display_name == name
+    assert str(message["Cc"]) == cc and str(message["Organization"]) == org
+    assert _envelope(message) == (
+        "z@example.org",
+        ["ann@example.org", "a@example.org", "b@example.org"],
+        {"ann@example.org"},
+    )
+    assert wire_bytes(pickle.loads(pickle.dumps(message))) == wire
+
+
+def test_non_ascii_address_keeps_utf8_headers():
+    message = build_message(RenderedMessage("Zoë <ann@münchen.de>", "Hi", "x\n"), sender="Zoë Team <team@example.org>")
+    assert needs_smtputf8(message)
+    assert "Zoë <ann@münchen.de>".encode() in wire_bytes(message)
 
 
 def test_long_subjects_round_trip_within_the_line_limit():

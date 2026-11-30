@@ -142,10 +142,13 @@ library, whose choices differ between Python versions.
   shorter: quoted-printable for most European languages, base64 for most other
   scripts. Bodies are never `8bit`, so they reach servers without 8BITMIME
   unchanged and keep their DKIM signature through relays.
-- **A non-ASCII subject** is written as RFC 2047 base64 encoded words, folded
-  between words. Python 3.10 to 3.12 drop a space when they fold a long subject
-  that mixes emoji or accented words with plain ones, so recipients would see
-  `openZoë`; the tool's own encoding gives the same bytes on every version.
+- **A non-ASCII subject, display name or header value** is written as RFC
+  2047 base64 encoded words, folded between words. Python 3.10 to 3.12 drop a
+  space when they fold a long subject or name that mixes emoji or accented
+  words with plain ones, so recipients would see `openZoë`; the tool's own
+  encoding gives the same bytes on every version. When an address itself is
+  non-ASCII and the message needs SMTPUTF8, the address headers are written as
+  UTF-8 instead.
   ASCII subjects are written as they are.
 - **List-Unsubscribe** is written exactly as given; see
   [deliverability](deliverability.md).

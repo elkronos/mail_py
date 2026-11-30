@@ -18,7 +18,7 @@ from email.headerregistry import BaseHeader, HeaderRegistry
 from email.message import EmailMessage, Message
 from email.policy import EmailPolicy, Policy
 from email.policy import default as _default_policy
-from email.utils import format_datetime, getaddresses
+from email.utils import format_datetime, formataddr, getaddresses
 from pathlib import Path
 from typing import Any
 
@@ -85,8 +85,14 @@ _REGISTRY = HeaderRegistry()
 _VERBATIM_CLASSES: dict[str, type[BaseHeader]] = {}
 
 
-def _verbatim_header(name: str, tokens: Sequence[str]) -> BaseHeader:
-    """A header object for ``name`` whose value is ``tokens`` joined by spaces."""
+def _verbatim_header(name: str, tokens: Sequence[str], *, decoded: str | None = None) -> BaseHeader:
+    """A header object for ``name`` whose value is ``tokens`` joined by spaces.
+
+    ``decoded`` is the text the tokens encode. When given, the object is
+    parsed from it, so ``str(header)`` and an address header's ``addresses``
+    hold the real text: the parsers of Python 3.10 and 3.11 split a word when
+    they decode encoded words in a display name.
+    """
     value = " ".join(tokens)
     if not tokens or not value.isascii() or any(len(name) + 2 + len(token) > _MAX_LINE for token in tokens):
         raise ValueError(f"{name} must be ASCII, with no part longer than {_MAX_LINE - len(name) - 2} characters")
@@ -96,7 +102,7 @@ def _verbatim_header(name: str, tokens: Sequence[str]) -> BaseHeader:
         # BaseHeader; listing those bases directly keeps the header picklable.
         bases = _REGISTRY[name].__bases__
         cls = _VERBATIM_CLASSES[name.lower()] = type(f"_Verbatim{bases[0].__name__}", (_Verbatim, *bases), {})
-    header = cls(name, value)
+    header = cls(name, value if decoded is None else decoded)
     header._tokens = tuple(tokens)  # type: ignore[attr-defined]
     return header
 
@@ -272,27 +278,67 @@ def _rfc2231_filename(name: str) -> list[str]:
     return tokens
 
 
-def _encoded_subject(subject: str) -> BaseHeader:
-    """A non-ASCII Subject as RFC 2047 base64 encoded words, folded between words.
+def _encoded_words(text: str, room: int) -> list[str]:
+    """``text`` as RFC 2047 base64 encoded words, each holding whole characters.
 
-    Python 3.10 to 3.12 drop a space when they fold a long subject that mixes
-    ASCII words with encoded ones (emoji, accented names), and recipients see
-    "openZoë". Encoding the whole subject here gives the same bytes on every
-    version: each encoded word holds whole characters, the whitespace between
-    encoded words is not part of the text (RFC 2047 section 6.2), and every
-    line stays within 76 characters.
+    The first word fits in ``room`` characters and the others in 75, a
+    continuation line after its leading space. Whitespace between encoded
+    words is not part of the text (RFC 2047 section 6.2), so folding between
+    them keeps every space of ``text``.
     """
     words: list[str] = []
-    room = _LINE_LENGTH - len("Subject: ")
     chunk = b""
-    for char in subject:
+    for char in text:
         data = char.encode("utf-8")
         if chunk and 12 + 4 * -(-(len(chunk) + len(data)) // 3) > room:  # =?utf-8?b?...?= around the base64
             words.append(f"=?utf-8?b?{base64.b64encode(chunk).decode('ascii')}?=")
             chunk, room = b"", _LINE_LENGTH - 1
         chunk += data
     words.append(f"=?utf-8?b?{base64.b64encode(chunk).decode('ascii')}?=")
-    return _verbatim_header("Subject", words)
+    return words
+
+
+def _encoded_subject(subject: str) -> BaseHeader:
+    """A non-ASCII Subject as RFC 2047 base64 encoded words, folded between words.
+
+    Python 3.10 to 3.12 drop a space when they fold a long subject that mixes
+    ASCII words with encoded ones (emoji, accented names), and recipients see
+    "openZoë". Encoding the whole subject here gives the same bytes on every
+    version, and every line stays within 76 characters.
+    """
+    return _verbatim_header("Subject", _encoded_words(subject, _LINE_LENGTH - len("Subject: ")))
+
+
+def _address_header(name: str, value: str) -> str | BaseHeader:
+    """The value to store for an address header such as ``From`` or ``Cc``.
+
+    A non-ASCII display name is written as RFC 2047 encoded words by the tool,
+    the way :func:`_encoded_subject` writes a subject, because Python 3.10 to
+    3.12 drop the space between two words when they fold one. The other
+    mailboxes keep their usual form. A value whose display names are all ASCII,
+    one with a group, and one with a non-ASCII address (written as UTF-8 for
+    SMTPUTF8) are left to the email package.
+    """
+    header = POLICY.header_factory(name, value)
+    addresses = getattr(header, "addresses", ())
+    groups = getattr(header, "groups", ())
+    if (
+        not addresses
+        or any(group.display_name is not None for group in groups)
+        or all(address.display_name.isascii() for address in addresses)
+        or not all(address.addr_spec.isascii() for address in addresses)
+    ):
+        return value
+    tokens: list[str] = []
+    for address in addresses:
+        if address.display_name.isascii():
+            tokens += re.split(r"(?<! ) ", formataddr((address.display_name, address.addr_spec)))
+        else:
+            room = _LINE_LENGTH - (len(name) + 2 if not tokens else 1)
+            tokens += [*_encoded_words(address.display_name, room), f"<{address.addr_spec}>"]
+        tokens[-1] += ","
+    tokens[-1] = tokens[-1].removesuffix(",")
+    return _verbatim_header(name, tokens, decoded=value)
 
 
 def _transfer_encoding(text: str) -> str:
@@ -316,11 +362,14 @@ def _extra_header(name: str, value: str) -> str | BaseHeader:
 
     An ASCII value is written as given, folded only at its spaces, because
     providers read these headers as plain tokens and the email package would
-    RFC 2047-encode a long one. Other values are left to the email package.
+    RFC 2047-encode a long one. Other values are RFC 2047 encoded words
+    written by the tool, as for a non-ASCII subject.
     """
     if any(unicodedata.category(c) == "Cc" for c in value):
         raise ValueError(f"the {name} header contains a control character: {value!r}")
-    return _verbatim_header(name, value.split()) if value.isascii() else value
+    if value.isascii():
+        return _verbatim_header(name, value.split())
+    return _verbatim_header(name, _encoded_words(value.strip(), _LINE_LENGTH - len(name) - 2))
 
 
 def _unsubscribe_uris(value: str) -> list[str]:
@@ -357,9 +406,11 @@ def build_message(
     The message always has ``Date`` and ``Message-ID`` headers (RFC 5322),
     a plain-text part, and, when the template has HTML, a
     ``multipart/alternative`` HTML part. It uses :data:`POLICY`. Text parts
-    are UTF-8 in ``7bit``, quoted-printable or base64 (never ``8bit``), and a
-    non-ASCII subject is written as RFC 2047 encoded words, so the bytes are
-    the same on every Python version.
+    are UTF-8 in ``7bit``, quoted-printable or base64 (never ``8bit``). A
+    non-ASCII subject, display name or other header value is written as RFC
+    2047 encoded words by the tool, so those headers have the same bytes on
+    every Python version; a message whose addresses need SMTPUTF8 has its
+    address headers written as UTF-8 instead.
 
     Args:
         rendered: Output of :meth:`Template.render`.
@@ -393,18 +444,18 @@ def build_message(
         raise ValueError("no From address: the template's From is empty here and no sender was given")
     if mailbox is None:
         raise ValueError(f"From must be exactly one valid address, got {from_value!r} ({reason})")
-    msg["From"] = from_value
+    msg["From"] = _address_header("From", from_value)
     on_behalf = rendered.headers.get("Sender", "")
     if on_behalf:
         if _parse_mailbox(on_behalf)[0] is None:
             raise ValueError(
                 f"Sender must be exactly one valid address, got {on_behalf!r} ({_parse_mailbox(on_behalf)[1]})"
             )
-        msg["Sender"] = on_behalf
-    msg["To"] = rendered.to
+        msg["Sender"] = _address_header("Sender", on_behalf)
+    msg["To"] = _address_header("To", rendered.to)
     for name in ("Cc", "Bcc", "Reply-To"):
         if rendered.headers.get(name):
-            msg[name] = rendered.headers[name]
+            msg[name] = _address_header(name, rendered.headers[name])
     msg["Subject"] = rendered.subject if rendered.subject.isascii() else _encoded_subject(rendered.subject)
     msg["Date"] = format_datetime(_now())
     msg["Message-ID"] = message_id(mailbox.domain)
