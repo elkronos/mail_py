@@ -1,3 +1,4 @@
+import dataclasses
 import json
 import re
 import smtplib
@@ -15,6 +16,7 @@ from email_merge_tool import (
     SMTPConfig,
     SMTPTransport,
     Template,
+    TemplateError,
     TransportError,
     bounced_addresses,
     mail_merge,
@@ -159,6 +161,19 @@ def test_real_send_over_ssl_with_login(people, fake_smtp, tmp_path):
     records = list(read_log(log))
     assert [r["status"] for r in records] == ["sent"] * 4
     assert all(r["message_id"] for r in records)
+
+
+def test_single_template_name_is_recorded(people, fake_smtp, tmp_path):
+    log = tmp_path / "log.jsonl"
+    report = mail_merge(TPL, people[:2], sender=SENDER, dry_run=False, transport=gmail(), log_path=log)
+    assert [r.variant for r in report.results] == ["default", "default"]
+    assert [r["variant"] for r in read_log(log)] == ["default", "default"]
+    assert {r.variant for r in mail_merge(TPL, people[:1], sender=SENDER).results} == {"default"}
+    renamed = dataclasses.replace(TPL, name="welcome")  # one template: a new name is no new arm
+    report = mail_merge(renamed, people, sender=SENDER, dry_run=False, transport=gmail(), log_path=log, resume=True)
+    assert [(r.status, r.variant) for r in report.results] == [("skipped", "welcome")] * 2 + [("sent", "welcome")] * 2
+    with pytest.raises(TemplateError, match="two templates are named 'default'; name them with -t NAME=FILE"):
+        mail_merge([TPL, TPL], people, sender=SENDER, seed=1)
 
 
 def test_outlook_uses_starttls_on_587(fake_smtp, people):

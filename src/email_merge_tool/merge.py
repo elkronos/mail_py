@@ -95,7 +95,8 @@ class Result:
             user or a disabled mailbox; resume skips it), or ``"uncertain"``
             (the connection dropped after the message data went out, so the
             server may have accepted it; it is not retried, and resume skips it).
-        variant: The template this recipient was assigned, with several templates.
+        variant: The name of the template used for this recipient, with one
+            template or several.
         message_id: The message's ``Message-ID``.
         detail: Why a message failed, bounced or was skipped, or which other
             recipients were refused.
@@ -195,7 +196,9 @@ def _as_templates(templates: TemplateLike | Sequence[TemplateLike] | Mapping[str
         if name is not None and tpl.name != name:
             tpl = dataclasses.replace(tpl, name=name)
         if tpl.name in result:
-            raise TemplateError(f"two templates are named {tpl.name!r}; give them distinct names")
+            raise TemplateError(
+                f"two templates are named {tpl.name!r}; name them with -t NAME=FILE or load_template(..., name=...)"
+            )
         result[tpl.name] = tpl
     if not result:
         raise TemplateError("no templates given")
@@ -570,7 +573,8 @@ def mail_merge(
         excluded=skip,
         exclude_before_assignment=exclude_before_assignment,
     )
-    if resume and log_path is not None:
+    labelled = len(tpls) > 1 or seed is not None or variant_field is not None or variants_from is not None
+    if resume and log_path is not None and labelled:  # with one plain template, a renamed file is no new arm
         arms.issues += _arm_changes(records, arms.labels, state.latest_delivered, to_field)
     errors = [i for i in arms.issues if i.severity == "error"]
     if errors:
@@ -579,7 +583,6 @@ def mail_merge(
         logger.warning("%s", issue)
     report.issues += arms.issues
     report.assignments = arms.assignments
-    labelled = len(tpls) > 1 or seed is not None or variant_field is not None or variants_from is not None
 
     large: list[tuple[int, int]] = []  # (row, size) of messages over LARGE_MESSAGE
     large_html: list[tuple[int, int]] = []  # (row, size) of HTML parts over LARGE_HTML
@@ -748,7 +751,7 @@ def mail_merge(
         if log is not None:
             log.close()
         for p in planned:
-            result = Result(p.to, "skipped", _label(p, labelled), detail=p.reason or LIMITED)
+            result = Result(p.to, "skipped", _label(p), detail=p.reason or LIMITED)
             report.results.append(result)
             if progress is not None:
                 progress(result)
@@ -813,7 +816,7 @@ def mail_merge(
         for planned_row in planned:
             _check_stop(should_stop, report, planned)
             to, envelope = planned_row.to, planned_row.envelope
-            variant_label = _label(planned_row, labelled)
+            variant_label = _label(planned_row)
             stop: FatalSendError | None = None
             row_fields = {
                 "run_id": run_id,
@@ -1428,9 +1431,9 @@ def _message_of(p: _Planned) -> EmailMessage:
     return p.message
 
 
-def _label(p: _Planned, labelled: bool) -> str | None:
-    """The variant shown in results and the log: the row's template in an experiment or with several templates."""
-    return p.variant if labelled else None
+def _label(p: _Planned) -> str | None:
+    """The variant shown in results and the log: the name of the row's template, or None for a row without one."""
+    return p.variant
 
 
 def _arm_changes(

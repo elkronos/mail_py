@@ -875,8 +875,7 @@ def _plan_arms(
     else:
         only = next(iter(tpls))
         plan.arms = [only] * count
-        if len(tpls) > 1:  # pragma: no cover - mail_merge refuses several templates without seed or variant_field
-            plan.labels = [only] * count
+        plan.labels = [only] * count
     return plan
 
 

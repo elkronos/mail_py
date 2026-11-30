@@ -97,6 +97,35 @@ def test_experiment_cli(files, capsys):
     assert (files / "a.csv").exists()
 
 
+def test_template_names_on_the_command_line(files, capsys):
+    for folder in ("en", "de"):
+        (files / folder).mkdir()
+        (files / folder / "invite.txt").write_text(f"Subject: Hi ({folder})\n\nHello\n", encoding="utf-8")
+    common = ["-d", str(files / "people.csv"), "--from", "t@example.org", "--seed", "1"]
+    unnamed = ["-t", str(files / "en" / "invite.txt"), "-t", str(files / "de" / "invite.txt")]
+    assert main(unnamed + common) == 2
+    assert "two templates are named 'invite'; name them with -t NAME=FILE" in capsys.readouterr().err
+    named = ["-t", f"formal={files / 'en' / 'invite.txt'}", "-t", f"casual={files / 'de' / 'invite.txt'}"]
+    assert main(named + common) == 0
+    assert "Assignment: casual=1, formal=1" in capsys.readouterr().out
+    odd = files / "a=b.txt"  # a file whose name has '=' is a file, not NAME=FILE
+    odd.write_text("Subject: S\n\nHello\n", encoding="utf-8")
+    assert main(["-t", str(odd), *common[:4]]) == 0
+
+
+def test_progress_shows_the_template_only_with_several(files, fake_smtp, capsys, monkeypatch):
+    monkeypatch.setenv("EMAIL_MERGE_PASSWORD", "pw")
+    (files / "b.txt").write_text("Subject: Hello\n\nHello\n", encoding="utf-8")
+    send = ["-d", str(files / "people.csv"), "--from", "t@gmail.com", "--service", "gmail", "--send", "--yes"]
+    assert main(["-t", str(files / "invite.txt"), *send, "--log", str(files / "one.jsonl")]) == 0
+    out = capsys.readouterr().out
+    assert re.search(r"sent  ann@example\.org$", out, re.MULTILINE) and "[invite]" not in out
+    both = ["-t", str(files / "invite.txt"), "-t", f"second={files / 'b.txt'}", "--seed", "1"]
+    assert main([*both, *send, "--log", str(files / "two.jsonl")]) == 0
+    out = capsys.readouterr().out
+    assert re.search(r"sent  ann@example\.org \[(invite|second)\]$", out, re.MULTILINE)
+
+
 def test_no_auth_relay_does_not_prompt(files, fake_smtp, monkeypatch):
     monkeypatch.delenv("EMAIL_MERGE_PASSWORD", raising=False)
     monkeypatch.setattr("getpass.getpass", lambda prompt: pytest.fail("prompted for a password"))

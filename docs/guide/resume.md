@@ -11,6 +11,9 @@ line: `timestamp`, `to`, `status` (`sent`, `failed`, `bounced` or
 message's `Cc` and `Bcc` addresses, and `accepted` lists the recipients the
 server took (it is left out when that is unknown, as for `uncertain`): after
 a refused `To`, it shows which `Cc` or `Bcc` got the message anyway.
+`variant` is the name of the template the message was made from, with one
+template or several (`-t NAME=FILE` and `load_template(..., name=...)` set
+it; by default it is the file name without its extension).
 
 Each run that sends starts with a `run` line and ends with a `run_end` line,
 both with the run's `run_id`. The `run` line records what decides who gets

@@ -115,7 +115,7 @@ Each line of `openhouse.jsonl` is one JSON object:
 
 ```json
 {"timestamp": "2026-03-01T14:02:11+00:00", "to": "ann.lee@example.org", "status": "sent",
- "variant": null, "message_id": "<170928...@example.org>", "detail": "", "seed": null}
+ "variant": "invite", "message_id": "<170928...@example.org>", "detail": "", "seed": null}
 ```
 
 Load it in Python with `email_merge_tool.read_log("openhouse.jsonl")` or in

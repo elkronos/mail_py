@@ -14,7 +14,7 @@ Without `--send`, the command validates everything, prints the first message
 
 | Option | Meaning |
 | --- | --- |
-| `-t, --template FILE` | Template (`.txt` or `.html`). Repeat it for experimental variants. |
+| `-t, --template FILE` | Template (`.txt` or `.html`). `NAME=FILE` names it, as in `-t control=invite.txt`; the default name is the file name without its extension. Repeat it for experimental variants. The name is recorded in the send log's `variant` field and the assignments table. |
 | `--html FILE` | HTML version of the matching `-t`. Give it once per `-t`, in the same order. |
 | `-d, --data FILE` | Recipients, `.csv` or `.json`. |
 | `--to-field COLUMN` | Address column (default `email`). |
@@ -99,6 +99,9 @@ email-merge -t invite.txt -d people.csv --from me@example.edu --host relay.lab.l
 # Two-arm experiment stratified by department, 2:1 allocation
 email-merge -t long.txt -t short.txt -d panel.csv --from me@example.edu \
     --seed 7 --strata department --weights 2,1 --assignments assign.csv
+
+# Two templates that share a file name, named on the command line
+email-merge -t formal=en/invite.txt -t casual=de/invite.txt -d panel.csv --from me@example.edu --seed 7
 
 # Reminder to non-responders who have not opted out, with a certificate attached per person
 email-merge -t reminder.txt -d panel.csv --from me@example.edu --exclude responded.txt --exclude optouts.txt \

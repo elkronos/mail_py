@@ -63,7 +63,8 @@ def build_parser() -> argparse.ArgumentParser:
         action="append",
         required=True,
         metavar="FILE",
-        help="template file (.txt or .html); repeat for experimental variants",
+        help="template file (.txt or .html); NAME=FILE names it (default: the file name without extension); "
+        "repeat for experimental variants",
     )
     g.add_argument(
         "--html",
@@ -227,10 +228,18 @@ def _header_options(values: Sequence[str]) -> dict[str, str]:
     return headers
 
 
-def _print_progress(result: Result) -> None:
-    extra = f" [{result.variant}]" if result.variant else ""
+def _print_progress(result: Result, *, show_variant: bool = False) -> None:
+    extra = f" [{result.variant}]" if show_variant and result.variant else ""
     detail = f" ({result.detail})" if result.detail else ""
     print(f"{result.status:>9}  {result.to}{extra}{detail}")
+
+
+def _template_option(value: str) -> tuple[str | None, str]:
+    """The name and file of a --template value: ``FILE``, or ``NAME=FILE`` unless a file has that name."""
+    name, equals, path = value.partition("=")
+    if not equals or not name.strip() or Path(value).exists():
+        return None, value
+    return name.strip(), path
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -273,7 +282,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.html and len(args.html) != len(args.template):
             raise TemplateError("give --html once for each --template (same order)")
         htmls = args.html or [None] * len(args.template)
-        templates = [load_template(t, html_path=h) for t, h in zip(args.template, htmls, strict=True)]
+        templates = [
+            load_template(path, html_path=h, name=name)
+            for (name, path), h in zip(map(_template_option, args.template), htmls, strict=True)
+        ]
+        several = len(templates) > 1  # show each result's template
         weights = [w.strip() for w in args.weights.split(",")] if args.weights else None
         common = dict(
             sender=args.sender,
@@ -342,7 +355,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 dry_run=False,
                 transport=transport,
                 min_interval=interval,
-                progress=lambda result: _print_progress(result),
+                progress=lambda result: _print_progress(result, show_variant=several),
                 max_consecutive_failures=args.max_failures,
                 should_stop=stop,
                 **common,
