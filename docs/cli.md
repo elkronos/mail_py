@@ -48,6 +48,7 @@ Without `--send`, the command validates everything, prints the first message
 | `--rate PER_MIN` | Maximum send rate (default 20 per minute; `0` for no limit). |
 | `--output-dir DIR` | Dry run: save every message as a `.eml` file. The `.eml` files an earlier dry run wrote to DIR are deleted first; other files are left alone. |
 | `--preview N` | Dry run: print the first N messages (default 1). |
+| `--version` | Print the version and exit. |
 
 The SMTP password comes from the `EMAIL_MERGE_PASSWORD` environment variable,
 or an interactive prompt.
