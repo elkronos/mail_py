@@ -438,7 +438,7 @@ def wire_bytes(message: Message, *, keep_bcc: bool = False, utf8: bool | None = 
     starting with "From " are left unchanged (smtplib's ``send_message``
     writes them as ">From "). Preflight, the SMTP transport and the dry run's
     ``.eml`` files all use this function, so validation checks the bytes that
-    are sent.
+    are sent, and the dry run's ``.eml`` bytes with ``Bcc`` included.
 
     Args:
         message: The message.

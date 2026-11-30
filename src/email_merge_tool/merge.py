@@ -725,13 +725,18 @@ def _clash_note(name: str) -> str:
 def _check_writable(message: EmailMessage) -> int:
     """Serialize ``message`` as delivery will, so a header that cannot be written stops the run before any send.
 
+    A message with a ``Bcc`` is also serialized with it, as a dry run's
+    ``.eml`` file holds it.
+
     Returns:
-        The size of the message as sent, in bytes.
+        The size of the message as sent (without ``Bcc``), in bytes.
 
     Raises:
         MessageError: for any failure, with the standard library's reason.
     """
     try:
+        if "Bcc" in message or "Resent-Bcc" in message:
+            wire_bytes(message, keep_bcc=True)
         return len(wire_bytes(message))
     except MessageError:
         raise

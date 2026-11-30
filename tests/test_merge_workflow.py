@@ -1,13 +1,16 @@
 import json
+import re
 import smtplib
 import ssl
 from email import message_from_bytes, policy
+from email.errors import MessageError
 
 import pytest
 
 from email_merge_tool import (
     AccountRefusedError,
     DataError,
+    DryRunTransport,
     FatalSendError,
     SMTPConfig,
     SMTPTransport,
@@ -43,6 +46,38 @@ def test_dry_run_writes_eml(people, tmp_path):
     assert len(files) == 4
     parsed = message_from_bytes(files[0].read_bytes(), policy=policy.default)
     assert parsed.get_content().startswith("Dear Ann")
+
+
+def test_bcc_that_cannot_be_written_fails_validation_in_a_dry_run(people, tmp_path):
+    # This display name folds into a bare line break on Python 3.10 to 3.12;
+    # the .eml file of a dry run keeps the Bcc, so validation must write it too.
+    bcc = "x" * 80 + " aaa" + "x" * 240 + " <audit@example.org>"
+    header = policy.default.header_factory("Bcc", bcc)
+    folded = header.fold(policy=policy.default.clone(linesep="\r\n")).removesuffix("\r\n")
+    broken = re.search(r"\r\n[^ \t]", folded) is not None
+    tpl = Template(subject="Hello {first_name}", text="Hi\n", headers={"Bcc": bcc})
+    out = tmp_path / "out"
+    if broken:
+        with pytest.raises(DataError, match="row 1: the message cannot be written: Bcc"):
+            mail_merge(tpl, people, sender=SENDER, output_dir=out)
+        assert not list(out.glob("*.eml"))
+    else:
+        mail_merge(tpl, people, sender=SENDER, output_dir=out)
+        files = sorted(out.glob("*.eml"))
+        assert len(files) == 4 and all(b"Bcc: " in f.read_bytes() for f in files)
+
+
+def test_dry_run_transport_reports_a_message_it_cannot_write(people, tmp_path, monkeypatch):
+    import email_merge_tool.transport as transport_module
+
+    def refuse(message, **options):
+        raise MessageError("Bcc: the header folds into a line that does not start with a space")
+
+    report = mail_merge(TPL, people[:1], sender=SENDER)
+    monkeypatch.setattr(transport_module, "wire_bytes", refuse)
+    transport = DryRunTransport(tmp_path / "out")
+    with pytest.raises(FatalSendError, match="cannot write"):
+        transport.send(report.messages[0])
 
 
 def test_validation_happens_before_any_send(people, fake_smtp):

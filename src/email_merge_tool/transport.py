@@ -898,7 +898,7 @@ class DryRunTransport:
                 self._manifest.write(name + "\n")  # listed first, so a file is never left unlisted
                 self._manifest.flush()
                 (self.output_dir / name).write_bytes(wire_bytes(message, keep_bcc=True))
-            except OSError as exc:
+            except (OSError, MessageError) as exc:
                 raise FatalSendError(f"cannot write {self.output_dir / name}: {exc}") from exc
         return {}
 
