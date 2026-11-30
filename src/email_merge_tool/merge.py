@@ -24,10 +24,11 @@ from typing import Any, NamedTuple
 from .data import (
     DataError,
     Issue,
+    _address_sources,
+    _load_address_source,
     _parse_mailbox,
     _valid_address_list,
     is_valid_address,
-    load_address_list,
     load_recipients,
     normalize_address,
     validate_recipients,
@@ -162,6 +163,17 @@ class MergeReport:
             counts[a.stratum, a.variant] = counts.get((a.stratum, a.variant), 0) + 1
         return sorted((stratum, arm, n) for (stratum, arm), n in counts.items())
 
+    def skip_counts(self) -> dict[str, int]:
+        """How many recipients were skipped for each reason (the ``detail``), in the order first seen.
+
+        For example ``{"excluded (optouts.txt)": 12, "already in the send log": 3}``.
+        """
+        counts: dict[str, int] = {}
+        for result in self.results:
+            if result.status == "skipped":
+                counts[result.detail] = counts.get(result.detail, 0) + 1
+        return counts
+
     def summary(self) -> str:
         statuses = ("sent", "dry_run", "failed", "bounced", "uncertain", "skipped")
         parts = [f"{s}: {self.count(s)}" for s in statuses if self.count(s)]
@@ -261,9 +273,11 @@ def mail_merge(
         variant_field: Column naming the template for each row, if you did the
             assignment yourself (mutually exclusive with ``seed``).
         assignments_path: Write the assignment table (CSV) here.
-        exclude: Addresses to skip (e.g. people who already responded): a
-            ``.txt``/``.csv``/``.json`` file, a DataFrame, or a list of
-            addresses, records or file paths. Every entry must be a valid
+        exclude: Addresses to skip (e.g. people who already responded and
+            people who opted out): a ``.txt``/``.csv``/``.json`` file, a
+            DataFrame, or a list of them, of addresses or of records. Every
+            list applies, and each skipped row names the list that excluded
+            it (``excluded (optouts.txt)``). Every entry must be a valid
             address; see :func:`load_address_list`.
         log_path: JSON Lines send log (audit trail; required for ``resume``).
             If the file already records sent messages, ``resume=True`` is
@@ -413,20 +427,15 @@ def mail_merge(
         records, fields, to_field=to_field, allow_duplicates=allow_duplicates, optional_fields=optional
     )
     keys = {normalize_address(r.get(to_field) or "") for r in records}
-    skip: set[str] = set()
+    skip: dict[str, str] = {}  # excluded address -> the label of the first list holding it
+    sources: dict[str, set[str]] = {}
     if exclude is not None:
-        try:
-            skip = load_address_list(exclude, to_field=to_field)
-        except DataError as exc:
-            issues.insert(0, Issue(None, "error", str(exc).replace("\n", "\n    "), where="exclude list"))
-        else:
-            if not skip:
-                issues.append(
-                    Issue(None, "warning", "it holds no addresses, so nobody is excluded", where="exclude list")
-                )
-            elif not skip & keys:
-                note = f"none of its {len(skip)} address(es) is in the recipient data"
-                issues.append(Issue(None, "warning", note, where="exclude list"))
+        sources, source_issues = _load_sources(exclude, "exclude", to_field)
+        issues[:0] = source_issues
+        for label, found in sources.items():
+            for key in found:
+                skip.setdefault(key, label)
+        issues += _source_warnings(sources, keys, "exclude") if not source_issues else []
     already: Mapping[str, set[str | None]] = {}  # logged address -> the row keys it was sent for
     orphaned: set[str] = set()  # in `already` only through a 'sending' record without an outcome
     bounced: set[str] = set()  # resume skips these too, unless retry_bounced
@@ -713,7 +722,7 @@ def mail_merge(
             tpls,
             recipients,
             records,
-            skip if exclude is not None else None,
+            set(skip) if exclude is not None else None,
             sender=sender,
             envelope_from=envelope_from,
             transport=active,
@@ -728,6 +737,7 @@ def mail_merge(
                 "resume": resume,
                 "retry_bounced": retry_bounced,
                 "allow_duplicates": allow_duplicates,
+                "exclude_sources": list(sources),
             },
             planned=len(now),
         )
@@ -1007,6 +1017,41 @@ def _exception_text(exc: BaseException) -> str:
     return f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
 
 
+def _load_sources(value: object, purpose: str, to_field: str) -> tuple[dict[str, set[str]], list[Issue]]:
+    """Load each source of an ``exclude`` argument: ``{label: addresses}``, and an error for each that fails."""
+    where = f"{purpose} list"
+    try:
+        listed = _address_sources(value, f"{purpose}= list")
+    except DataError as exc:
+        return {}, [Issue(None, "error", str(exc), where=where)]
+    sources: dict[str, set[str]] = {}
+    issues = []
+    for label, source in listed:
+        try:
+            found = _load_address_source(label, source, to_field=to_field)
+        except DataError as exc:
+            issues.append(Issue(None, "error", str(exc).replace("\n", "\n    "), where=where))
+        else:
+            sources.setdefault(label, set()).update(found)
+    if not listed:
+        sources[f"{purpose}= list"] = set()
+    return sources, issues
+
+
+def _source_warnings(sources: Mapping[str, set[str]], keys: Collection[str], purpose: str) -> list[Issue]:
+    """Warnings for each exclusion list that is empty or names nobody in the data."""
+    issues = []
+    for label, found in sources.items():
+        if not found:
+            note = f"{label}: it holds no addresses, so nobody is excluded"
+        elif found.isdisjoint(keys):
+            note = f"{label}: none of its {len(found)} address(es) is in the recipient data"
+        else:
+            continue
+        issues.append(Issue(None, "warning", note, where=f"{purpose} list"))
+    return issues
+
+
 def _check_send_log(path: Path, resume: bool, retry_bounced: bool, keys: set[str]) -> tuple[_LogState, list[Issue]]:
     """Read the send log before a run, and say what is wrong with using it.
 
@@ -1236,7 +1281,7 @@ class _Planned(NamedTuple):
 def _plan(
     rows: Sequence[_Planned],
     *,
-    skip: Collection[str],
+    skip: Mapping[str, str],
     already: Mapping[str, Collection[str | None]],
     orphaned: Collection[str],
     bounced: Collection[str],
@@ -1246,7 +1291,8 @@ def _plan(
 ) -> tuple[list[_Planned], list[Issue]]:
     """``rows`` with each one's skip detail filled in (``reason``), None for a row to send, and warnings.
 
-    The first that applies wins: excluded, already in the send log, a
+    The first that applies wins: excluded (``skip`` maps each excluded
+    address to the label of its list), already in the send log, a
     'sending' record without an outcome (:data:`ORPHANED`), bounced, the
     ``limit`` of attempts reached, then ``daily_left`` recipients used up:
     the first row whose recipients do not fit, and every row to send after
@@ -1270,7 +1316,7 @@ def _plan(
         reason = None
         logged = already.get(p.key)
         if p.key in skip:
-            reason = "excluded"
+            reason = f"excluded ({skip[p.key]})"
         elif p.reason is not None:  # set when the row was planned, as for an arm not sent in this run
             reason = p.reason
         elif logged:

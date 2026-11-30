@@ -1296,3 +1296,41 @@ def test_should_stop_ends_the_run_between_messages(people, fake_smtp, tmp_path):
     assert end["type"] == "run_end" and end["stopped"].startswith("stopped on request")
     again = mail_merge(TPL, people, sender=SENDER, dry_run=False, transport=gmail(), log_path=log, resume=True)
     assert [r.status for r in again.results] == ["skipped", "sent", "sent", "sent"]
+
+
+def test_exclude_sources_are_unioned_and_counted(people, tmp_path):
+    optouts = tmp_path / "optouts.txt"
+    optouts.write_text("ann@example.org\nbo@example.org\n", encoding="utf-8")
+
+    class FakeFrame:
+        columns = ["email"]
+
+        def to_dict(self, orient):
+            return [{"email": "di@example.org"}, {"email": "bo@example.org"}]
+
+    report = mail_merge(TPL, people, sender=SENDER, exclude=[optouts, ["cy@example.org"], FakeFrame()])
+    assert [(r.to, r.detail) for r in report.results if r.status == "skipped"] == [
+        ("ann@example.org", f"excluded ({optouts})"),
+        ("bo@example.org", f"excluded ({optouts})"),  # the first list holding it is named
+        ("cy@example.org", "excluded (list 2)"),
+        ("di@example.org", "excluded (DataFrame 3)"),
+    ]
+    assert report.skip_counts() == {f"excluded ({optouts})": 2, "excluded (list 2)": 1, "excluded (DataFrame 3)": 1}
+    loose = mail_merge(TPL, people, sender=SENDER, exclude=["cy@example.org", optouts, "di@example.org"])
+    assert loose.skip_counts() == {f"excluded ({optouts})": 2, "excluded (exclude= list)": 2}
+
+
+def test_each_exclusion_list_is_checked_on_its_own(people, tmp_path):
+    empty = tmp_path / "optouts.txt"
+    empty.write_text("# nobody yet\n", encoding="utf-8")
+    report = mail_merge(TPL, people, sender=SENDER, exclude=[empty, ["zed@example.org"], ["ann@example.org"]])
+    assert [i.message for i in report.issues] == [
+        f"{empty}: it holds no addresses, so nobody is excluded",
+        "list 2: none of its 1 address(es) is in the recipient data",
+    ]
+    with pytest.raises(DataError) as caught:
+        mail_merge(TPL, people, sender=SENDER, exclude=[tmp_path / "missing.txt", ["ann@example.org, responded"]])
+    assert [str(i).split("\n")[0] for i in caught.value.issues] == [
+        f"error: exclude list: address list not found: {tmp_path / 'missing.txt'}",
+        "error: exclude list: 1 address list entry matches nobody:",
+    ]

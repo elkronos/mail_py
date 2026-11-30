@@ -7,6 +7,7 @@ import csv
 import difflib
 import io
 import json
+import os
 import re
 import unicodedata
 from collections.abc import Iterable, Mapping, Sequence
@@ -305,15 +306,134 @@ def load_address_list(source: object, *, to_field: str = "email") -> set[str]:
       and semicolons left by spreadsheet exports);
     * a ``.csv``/``.json`` file, or a pandas ``DataFrame``, with a
       ``to_field`` column;
-    * an iterable whose items are addresses, records (dicts) with a
-      ``to_field`` key, or paths to any of the files above.
+    * a list (or other iterable) of any of these: file paths, DataFrames,
+      lists, addresses and records (dicts) with a ``to_field`` key. A path
+      given as a string that ends in ``.txt``, ``.csv`` or ``.json``, or
+      names an existing file, is always read as a file.
 
     Every entry must be one valid address. An entry that is not (for example
     ``"ann@x.org, responded"``) raises :class:`DataError` naming its line,
     because a suppression entry that matches nobody silently suppresses nobody.
     """
     entries: list[tuple[str, str]] = []
-    _collect_addresses(source, to_field, entries)
+    for label, item in _address_sources(source, "address list"):
+        entries += _address_entries(label, item, to_field)
+    return _address_keys(entries)
+
+
+@dataclass(frozen=True)
+class _Items:
+    """Addresses and records given directly in a list, with their 1-based positions in it."""
+
+    items: tuple[tuple[int, object], ...]
+
+
+def _is_frame(value: object) -> bool:
+    return hasattr(value, "to_dict") and hasattr(value, "columns")  # pandas.DataFrame
+
+
+def _names_file(text: str) -> bool:
+    """Whether a string in an address list is a file: it has a data-file suffix or names an existing path."""
+    value = text.strip()
+    return Path(value).suffix.lower() in _ADDRESS_LIST_SUFFIXES or os.path.exists(value)
+
+
+def _address_sources(value: object, loose: str) -> list[tuple[str, object]]:
+    """Split an address list argument into its sources, as ``(label, source)`` pairs.
+
+    A path is one source, labelled as given; so is a DataFrame, and so is
+    each path, DataFrame or nested list inside a list ("DataFrame 3", "list
+    2", by position). The other items of a list (addresses, records, missing
+    values) form one source labelled ``loose``, placed where the first of
+    them stands.
+    """
+    if value is None:
+        return []
+    if isinstance(value, (str, Path)):
+        return [(str(value), Path(value))]
+    if _is_frame(value):
+        return [("DataFrame", value)]
+    if isinstance(value, (bytes, Mapping)) or not isinstance(value, Iterable):
+        raise DataError("an address list must be a file path, a DataFrame, or a list of addresses")
+    sources: list[tuple[str, object]] = []
+    items: list[tuple[int, object]] = []
+    at = 0
+    for number, item in enumerate(value, start=1):
+        if isinstance(item, Path):
+            sources.append((str(item), item))
+        elif isinstance(item, str) and _names_file(item):
+            sources.append((item.strip(), Path(item.strip())))
+        elif _is_frame(item):
+            sources.append((f"DataFrame {number}", item))
+        elif isinstance(item, Iterable) and not isinstance(item, (str, bytes, Mapping)):
+            sources.append((f"list {number}", item))
+        else:
+            if not items:
+                at = len(sources)
+            items.append((number, item))
+    if items:
+        sources.insert(at, (loose, _Items(tuple(items))))
+    return sources
+
+
+def _load_address_source(label: str, source: object, *, to_field: str) -> set[str]:
+    """The normalized addresses of one source from :func:`_address_sources`.
+
+    Raises:
+        DataError: the source cannot be read, or an entry is not one valid address.
+    """
+    return _address_keys(_address_entries(label, source, to_field))
+
+
+def _address_entries(label: str, source: object, to_field: str) -> list[tuple[str, str]]:
+    """The ``(where, value)`` entries of one address list source."""
+    entries: list[tuple[str, str]] = []
+    if isinstance(source, Path):
+        if not source.is_file():
+            raise DataError(f"address list not found: {label}")
+        suffix = source.suffix.lower()
+        if suffix == ".txt":
+            for number, line in enumerate(_read_text(source).split("\n"), start=1):
+                value = _without_invisible(line).strip()
+                if not value or value.startswith("#"):
+                    continue
+                value = re.sub(r"\s+#.*$", "", value).rstrip(",;\t ")
+                if value:
+                    entries.append((f"{label}, line {number}", value))
+            return entries
+        if suffix not in {".csv", ".json"}:
+            raise DataError(f"{label}: unsupported address list type {suffix!r}; use .txt, .csv or .json")
+        _collect_records(load_recipients(source), to_field, label, entries)
+        return entries
+    if _is_frame(source):
+        _collect_records(load_recipients(source), to_field, label, entries)
+        return entries
+    if not isinstance(source, _Items):  # a list inside the list
+        for inner, item in _address_sources(source, label):
+            entries += _address_entries(inner, item, to_field)
+        return entries
+    for number, item in source.items:
+        where = f"{label}, item {number}"
+        if isinstance(item, Mapping):
+            if to_field not in item:
+                raise DataError(f"{where}: no {to_field!r} key")
+            value = _stringify(item[to_field], where).strip()
+        elif _is_missing(item):
+            continue
+        elif isinstance(item, bytes):
+            try:
+                value = item.decode("utf-8").strip()
+            except UnicodeDecodeError:
+                raise DataError(f"{where} is not UTF-8 text") from None
+        else:
+            value = str(item).strip()
+        if value:
+            entries.append((where, value))
+    return entries
+
+
+def _address_keys(entries: Sequence[tuple[str, str]]) -> set[str]:
+    """The normalized addresses of address list entries; DataError naming every entry that is not one."""
     keys: set[str] = set()
     problems: list[str] = []
     for where, value in entries:
@@ -327,64 +447,9 @@ def load_address_list(source: object, *, to_field: str = "email") -> set[str]:
             keys.add(address.addr_spec.lower())
     if problems:
         shown = problems[:20] + ([f"... and {len(problems) - 20} more"] if len(problems) > 20 else [])
-        noun = "entry" if len(problems) == 1 else "entries"
-        raise DataError(f"{len(problems)} address list {noun} would exclude nobody:\n  " + "\n  ".join(shown))
+        head = "1 address list entry matches" if len(problems) == 1 else f"{len(problems)} address list entries match"
+        raise DataError(f"{head} nobody:\n  " + "\n  ".join(shown))
     return keys
-
-
-def _collect_addresses(source: object, to_field: str, entries: list[tuple[str, str]]) -> None:
-    if isinstance(source, (str, Path)):
-        path = Path(source)
-        if not path.is_file():
-            raise DataError(f"address list not found: {source}")
-        suffix = path.suffix.lower()
-        if suffix == ".txt":
-            for number, line in enumerate(_read_text(path).split("\n"), start=1):
-                value = _without_invisible(line).strip()
-                if not value or value.startswith("#"):
-                    continue
-                value = re.sub(r"\s+#.*$", "", value).rstrip(",;\t ")
-                if value:
-                    entries.append((f"{path}, line {number}", value))
-            return
-        if suffix not in {".csv", ".json"}:
-            raise DataError(f"{path}: unsupported address list type {suffix!r}; use .txt, .csv or .json")
-        _collect_records(load_recipients(path), to_field, str(path), entries)
-        return
-    if hasattr(source, "to_dict") and hasattr(source, "columns"):  # pandas.DataFrame
-        _collect_records(load_recipients(source), to_field, "DataFrame", entries)
-        return
-    if isinstance(source, (bytes, Mapping)) or not isinstance(source, Iterable):
-        raise DataError("an address list must be a file path, a DataFrame, or a list of addresses")
-    for number, item in enumerate(source, start=1):
-        if isinstance(item, Mapping):
-            if to_field not in item:
-                raise DataError(f"address list item {number} has no {to_field!r} key")
-            value = _stringify(item[to_field], f"address list item {number}").strip()
-            if value:
-                entries.append((f"item {number}", value))
-        elif isinstance(item, Path):
-            _collect_addresses(item, to_field, entries)
-        elif _is_missing(item):
-            continue
-        else:
-            if isinstance(item, bytes):
-                try:
-                    value = item.decode("utf-8").strip()
-                except UnicodeDecodeError:
-                    raise DataError(f"address list item {number} is not UTF-8 text") from None
-            else:
-                value = str(item).strip()
-            if not value:
-                continue
-            # A name like "optout@2024.csv" is both a file and a valid-looking
-            # address; an existing file wins.
-            if Path(value).suffix.lower() in _ADDRESS_LIST_SUFFIXES and (
-                Path(value).is_file() or _parse_mailbox(value)[0] is None
-            ):
-                _collect_addresses(Path(value), to_field, entries)
-            else:
-                entries.append((f"item {number}", value))
 
 
 def _read_text(path: Path) -> str:

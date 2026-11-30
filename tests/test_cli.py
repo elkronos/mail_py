@@ -396,3 +396,15 @@ def test_cli_seed_with_one_template_exits_2(files, capsys):
     )
     assert code == 2
     assert "seed (--seed) randomizes between several templates" in capsys.readouterr().err
+
+
+def test_every_exclude_file_applies(files, fake_smtp, capsys):
+    (files / "unsub.txt").write_text("ann@example.org\n", encoding="utf-8")
+    (files / "resp.txt").write_text("bo@example.org\n", encoding="utf-8")
+    lists = ["--exclude", str(files / "unsub.txt"), "--exclude", str(files / "resp.txt")]
+    code = main(["-t", str(files / "invite.txt"), "-d", str(files / "people.csv"), "--from", "t@example.org", *lists])
+    out = capsys.readouterr().out
+    assert code == 0 and "Dry run: 0 message(s) ready, 2 skipped." in out
+    assert f"Skipped: 1 excluded ({files / 'unsub.txt'}), 1 excluded ({files / 'resp.txt'})" in out
+    assert main(_send_args(files, "--log", str(files / "log.jsonl"), *lists)) == 0
+    assert fake_smtp.instances == []  # nobody left to send to, so no connection

@@ -178,13 +178,30 @@ email-merge -t reminder.txt -d panel.csv --exclude responded.txt --send --log re
 comment lines, trailing `# comments`, and trailing commas or semicolons left
 by spreadsheet exports are ignored. Every other entry must be one valid
 address: a line such as `ann@example.org, responded` stops the run with its
-line number, because an entry that matches nobody would exclude nobody. If no
-excluded address appears in the recipient data, you get a warning.
+line number, because an entry that matches nobody would exclude nobody.
 
-In Python, `exclude=` also accepts a DataFrame, or a list of addresses,
-records (dicts) or file paths. Use a *new* log for each wave.
+Give `--exclude` once per list; every list applies. Also honor opt-outs:
+keep a suppression list of people who unsubscribed or asked not to be
+contacted, and pass it on every mailing:
 
-Also honor opt-outs: keep a suppression list of people who unsubscribed or
-asked not to be contacted, and pass it with `--exclude` on every mailing. In
-Python, pass several lists at once (`exclude=["optout.txt", "responded.csv"]`);
-on the command line, combine them into one file first.
+```bash
+email-merge -t reminder.txt -d panel.csv --exclude optouts.txt --exclude responded.csv \
+    --send --log reminder1.jsonl
+```
+
+Each skipped row names the list that excluded it, and the preview and the
+end of the run count them per list:
+
+```text
+Skipped: 12 excluded (optouts.txt), 40 excluded (responded.csv)
+```
+
+An address on several lists counts for the first one given. A list that is
+empty, or holds nobody in the recipient data, gets a warning naming it.
+
+In Python, `exclude=` takes one source or a list of them: file paths,
+DataFrames, lists, addresses and records (dicts), as in
+`exclude=["optouts.txt", "responded.csv"]`. A string that ends in `.txt`,
+`.csv` or `.json`, or names an existing file, is read as a file, never as
+an address. `MergeReport.skip_counts()` gives the same counts as a dict.
+Use a *new* log for each wave.

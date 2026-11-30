@@ -399,3 +399,13 @@ def test_empty_values_of_optional_fields_are_not_reported():
     rows = [{"email": "ann@example.org", "first_name": "", "dept": ""}]
     issues = validate_recipients(rows, {"first_name", "dept"}, optional_fields={"first_name"})
     assert [i.message for i in issues] == ["empty value for {dept}"]
+
+
+def test_data_file_names_are_never_addresses(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    with pytest.raises(DataError, match="address list not found: optout@2024.csv"):
+        load_address_list(["optout@2024.csv"])  # looks like an address, but names a data file
+    (tmp_path / "optouts").write_text("ann@example.org\n", encoding="utf-8")
+    with pytest.raises(DataError, match="optouts: unsupported address list type ''"):
+        load_address_list(["optouts"])  # an existing file, even without a suffix
+    assert load_address_list(["bo@example.org", ["cy@example.org"]]) == {"bo@example.org", "cy@example.org"}

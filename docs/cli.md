@@ -28,6 +28,7 @@ Without `--send`, the command validates everything, prints the first message
 | `--allow-duplicates` | Permit an address on several rows. |
 | `--allow-literal-braces` | Send brace text such as `{ name }` or `{{name}}` as written, without the placeholder-syntax check. See [coming from other tools](guide/templates.md#coming-from-other-tools). |
 | `--max-size MB` | Largest message allowed, measured as sent, in MB of 1,000,000 bytes (default 25; `0` for no limit). A larger message fails validation, naming its attachments. |
+| `--exclude FILE` | Addresses to skip: `.txt` (one per line), `.csv` or `.json`. Repeatable; every list applies, and the preview counts the rows each one skips. Every entry must be one valid address; see [reminder waves](guide/resume.md#reminder-waves). |
 | `--seed SEED` | Randomly assign templates, reproducibly. |
 | `--strata COLUMN` | Stratify the assignment on this column. Repeatable. |
 | `--weights 2,1` | Allocation ratio between templates, in their order (default equal). Numbers or fractions, such as `2,1` or `1/3,2/3`; only the ratio matters. |
@@ -43,7 +44,6 @@ Without `--send`, the command validates everything, prints the first message
 | `--no-log` | Send without a log. An interrupted run then cannot be resumed, and a repeated run is not refused. |
 | `--resume` | Skip addresses the log records as `sent`, `uncertain` or `bounced`. Needs `--log`; the log must exist and belong to this mailing. |
 | `--retry-bounced` | With `--resume`, send again to addresses the log records as `bounced` (unknown user or disabled mailbox). |
-| `--exclude FILE` | Addresses to skip (`.txt`, one per line, or `.csv`/`.json`). Every entry must be one valid address; see [reminder waves](guide/resume.md#reminder-waves). |
 | `--limit N` | Attempt at most N messages this run. Failed, bounced and `uncertain` messages count, so a run never tries more than N. |
 | `--daily-limit N` | Send to at most N recipients in any 24 hours, counting `To`, `Cc` and `Bcc` of the messages `--log` records in the last 24 hours. Rows that don't fit wait for a later run. Needs `--log`. |
 | `--max-failures N` | Stop after N failed messages in a row (default 5; `0` never stops). Unknown or disabled addresses and full mailboxes don't count, with or without an enhanced status code (`5.1.1`, `5.2.2`, a plain `550 User unknown`). |
@@ -97,7 +97,7 @@ email-merge -t invite.txt -d people.csv --from me@example.edu --host relay.lab.l
 email-merge -t long.txt -t short.txt -d panel.csv --from me@example.edu \
     --seed 7 --strata department --weights 2,1 --assignments assign.csv
 
-# Reminder to non-responders, with a certificate attached per person
-email-merge -t reminder.txt -d panel.csv --from me@example.edu --exclude responded.txt \
+# Reminder to non-responders who have not opted out, with a certificate attached per person
+email-merge -t reminder.txt -d panel.csv --from me@example.edu --exclude responded.txt --exclude optouts.txt \
     --attachment-field certificate_path
 ```

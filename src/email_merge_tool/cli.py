@@ -111,6 +111,14 @@ def build_parser() -> argparse.ArgumentParser:
         help="largest message allowed, as sent, in MB of 1,000,000 bytes (default 25; 0 for no limit)",
     )
 
+    g = p.add_argument_group("recipients")
+    g.add_argument(
+        "--exclude",
+        action="append",
+        metavar="FILE",
+        help="addresses to skip: .txt (one per line), .csv or .json; repeatable, all lists apply",
+    )
+
     g = p.add_argument_group("experiment")
     g.add_argument("--seed", help="random seed for assigning templates (required with several templates)")
     g.add_argument("--strata", action="append", metavar="COLUMN", help="stratify assignment on this column")
@@ -139,7 +147,6 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="with --resume, send again to addresses --log records as bounced (unknown user, disabled mailbox)",
     )
-    g.add_argument("--exclude", metavar="FILE", help="addresses to skip (.txt one per line, or .csv/.json)")
     g.add_argument("--limit", type=int, metavar="N", help="attempt at most N messages this run (failed ones count)")
     g.add_argument(
         "--daily-limit",
@@ -246,7 +253,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             weights=weights,
             variant_field=args.variant_field,
             assignments_path=args.assignments,
-            exclude=args.exclude,
+            exclude=[Path(p) for p in args.exclude] if args.exclude else None,
             log_path=args.log,
             resume=args.resume,
             retry_bounced=args.retry_bounced,
@@ -266,6 +273,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         _show_preview(preview, args.preview)
         for line in _assignment_lines(preview, [t.name for t in templates], args.strata or [], args.variant_field):
             print(line)
+        if preview.skipped:
+            print(_skipped_line(preview))
         if args.log:
             _show_log(Path(args.log))
         if not args.send:
@@ -299,6 +308,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 **common,
             )
         print(f"\nDone: {report.summary()}.")
+        if report.skipped:
+            print(_skipped_line(report))
         if report.uncertain:
             kept = "They are logged as 'uncertain', and --resume will not send them again." if args.log else ""
             print(
@@ -349,11 +360,13 @@ def main(argv: Sequence[str] | None = None) -> int:
 
 def _skip_reasons(report: MergeReport) -> str:
     """`` (already in the send log: 2, limit reached: 1)``: how many rows were skipped for each reason."""
-    reasons: dict[str, int] = {}
-    for result in report.results:
-        if result.status == "skipped":
-            reasons[result.detail] = reasons.get(result.detail, 0) + 1
+    reasons = report.skip_counts()
     return f" ({', '.join(f'{detail}: {n}' for detail, n in reasons.items())})" if reasons else ""
+
+
+def _skipped_line(report: MergeReport) -> str:
+    """``Skipped: 12 excluded (optouts.txt), 3 already in the send log``."""
+    return "Skipped: " + ", ".join(f"{n} {detail}" for detail, n in report.skip_counts().items())
 
 
 class _StopOnSignal:
