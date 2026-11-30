@@ -548,9 +548,13 @@ def mail_merge(
     try:
         _open(active)
         done = skip | already | bounced
-        _check_size_limit(
-            active, [(row, b[3]) for row, b in enumerate(built, 1) if normalize_address(b[0]) not in done]
-        )
+        waiting = [(row, b[3]) for row, b in enumerate(built, 1) if normalize_address(b[0]) not in done]
+        now = waiting if limit is None else waiting[:limit]  # the rest is left for a later run
+        _check_size_limit(active, now)
+        later = _size_issue(active, waiting[len(now) :])
+        if later is not None:
+            logger.warning("%s", later)
+            report.issues.append(later)
         for to, variant, message, _size, envelope in built:
             key = normalize_address(to)
             variant_label = variant if len(tpls) > 1 else None
@@ -781,7 +785,8 @@ def _too_large(size: int, limit: int, files: Sequence[Path]) -> str:
 def _check_size_limit(transport: Transport, sizes: Sequence[tuple[int, int]]) -> None:
     """Stop before the first send if a message is larger than the transport's ``size_limit``.
 
-    ``sizes`` holds (row, size) for the messages this run would send.
+    ``sizes`` holds (row, size) for the messages this run will attempt, not
+    those that ``limit`` leaves for a later run.
     """
     limit = getattr(transport, "size_limit", None)
     if not isinstance(limit, int) or limit <= 0:
@@ -794,6 +799,21 @@ def _check_size_limit(transport: Transport, sizes: Sequence[tuple[int, int]]) ->
             f"the server accepts messages up to {_mb(limit)} (its SIZE limit), and {len(over)} message(s) are "
             f"larger: {rows}{more}. Nothing was sent; make the attachments smaller or link to the files instead."
         )
+
+
+def _size_issue(transport: Transport, sizes: Sequence[tuple[int, int]]) -> Issue | None:
+    """A warning when messages left for a later run (by ``limit``) are larger than the transport's ``size_limit``."""
+    limit = getattr(transport, "size_limit", None)
+    if not isinstance(limit, int) or limit <= 0:
+        return None
+    over = sum(size > limit for _, size in sizes)
+    if not over:
+        return None
+    note = (
+        f"{over} message(s) left for a later run are larger than the server accepts ({_mb(limit)}); "
+        "that run will stop at them unless they are made smaller"
+    )
+    return Issue(None, "warning", note, where="message size")
 
 
 def _takes_envelope_from(transport: object) -> bool:

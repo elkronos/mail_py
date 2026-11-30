@@ -174,8 +174,10 @@ will be sent:
 - Messages over 10 MB get one warning, since many receiving servers refuse
   messages that size.
 - Once connected, the server's own limit, the `SIZE` in its EHLO reply, is
-  checked before the first message goes out. If any message of the run is
-  larger, the run stops with nothing sent, and the error lists those rows.
+  checked before the first message goes out. If any message this run will
+  send is larger, the run stops with nothing sent, and the error lists those
+  rows. Messages that `--limit` leaves for a later run get a warning
+  instead, since that run will stop at them.
   Without this check each oversized message would fail on its own, and a
   server that checks the size only after receiving the message would be sent
   the whole message every time.

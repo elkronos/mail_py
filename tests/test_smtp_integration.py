@@ -750,3 +750,19 @@ def test_greylisted_cc_is_not_retried(server, people, sleeps, tmp_path):
     assert result.status == "sent"
     assert result.detail == "some recipients refused: archive@example.org (451 4.7.1 Greylisted, try again)"
     assert sleeps == [] and [d.rcpt_tos for d in server.delivered] == [["ann@example.org"]]
+
+
+def test_the_size_check_skips_rows_left_for_a_later_run(serve, people, sleeps, tmp_path):
+    server = serve(data_size_limit=20_000)
+    big = Template(subject="s", text="{note}")
+    rows = [dict(people[0], note="short"), dict(people[1], note="x" * 30_000)]
+    report = send(server, rows, template=big, tmp_path=tmp_path, limit=1)
+    assert [r.status for r in report.results] == ["sent", "skipped"]
+    assert [d.rcpt_tos for d in server.delivered] == [["ann@example.org"]]
+    assert [i.message for i in report.issues if i.where == "message size"] == [
+        "1 message(s) left for a later run are larger than the server accepts (20,000 bytes); "
+        "that run will stop at them unless they are made smaller"
+    ]
+    with pytest.raises(FatalSendError, match="1 message\\(s\\) are larger: row 2"):
+        send(server, rows, template=big, tmp_path=tmp_path, limit=1, resume=True)
+    assert server.count("MAIL") == 1  # the second run stopped before its first message
