@@ -10,8 +10,8 @@ import json
 import os
 import re
 import unicodedata
-from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from collections.abc import Collection, Iterable, Mapping, Sequence
+from dataclasses import dataclass, field
 from email import policy
 from email.errors import NonASCIILocalPartDefect, ObsoleteHeaderDefect
 from email.headerregistry import Address
@@ -50,7 +50,7 @@ _MAX_HEADER_LENGTH = 4096
 _LONE_ADDRESS = re.compile(r"<?[^\s@,;<>\"]+@[^\s@,;<>\"]+\.[^\s@,;<>\"]+>?")
 _LINE_BREAK = re.compile(r"\r\n|\r|\n")
 
-_ADDRESS_LIST_SUFFIXES = {".txt", ".csv", ".json"}
+_ADDRESS_LIST_SUFFIXES = {".txt", ".csv", ".json", ".jsonl"}
 
 
 class DataError(EmailMergeError, ValueError):
@@ -296,7 +296,7 @@ def _looks_like_row(line: str, spaced: bool) -> bool:
     return any("@" in f and _LONE_ADDRESS.fullmatch(f.strip()) for f in fields)
 
 
-def load_address_list(source: object, *, to_field: str = "email") -> set[str]:
+def load_address_list(source: object, *, to_field: str = "email", statuses: Collection[str] | None = None) -> set[str]:
     """Load a set of normalized addresses, e.g. people who already responded.
 
     ``source`` may be:
@@ -305,20 +305,27 @@ def load_address_list(source: object, *, to_field: str = "email") -> set[str]:
       lines and trailing `` # comments`` are ignored, as are trailing commas
       and semicolons left by spreadsheet exports);
     * a ``.csv``/``.json`` file, or a pandas ``DataFrame``, with a
-      ``to_field`` column;
+      ``to_field`` column, or a column named like it in other letter case,
+      or a single column;
+    * a ``.jsonl`` send log: the addresses it records with one of
+      ``statuses`` (``"sent"``, ``"uncertain"``, ``"failed"``,
+      ``"bounced"``), by default ``sent`` and ``uncertain``, the addresses
+      resume skips. A message whose outcome was never logged counts as
+      ``uncertain``;
     * a list (or other iterable) of any of these: file paths, DataFrames,
       lists, addresses and records (dicts) with a ``to_field`` key. A path
-      given as a string that ends in ``.txt``, ``.csv`` or ``.json``, or
-      names an existing file, is always read as a file.
+      given as a string that ends in ``.txt``, ``.csv``, ``.json`` or
+      ``.jsonl``, or names an existing file, is always read as a file.
 
-    Every entry must be one valid address. An entry that is not (for example
+    Every entry must be one valid address (send log entries are taken as
+    logged, as resume takes them). An entry that is not (for example
     ``"ann@x.org, responded"``) raises :class:`DataError` naming its line,
     because a suppression entry that matches nobody silently suppresses nobody.
     """
-    entries: list[tuple[str, str]] = []
+    reader = _AddressReader(to_field, statuses)
     for label, item in _address_sources(source, "address list"):
-        entries += _address_entries(label, item, to_field)
-    return _address_keys(entries)
+        reader.read(label, item)
+    return reader.keys()
 
 
 @dataclass(frozen=True)
@@ -376,60 +383,121 @@ def _address_sources(value: object, loose: str) -> list[tuple[str, object]]:
     return sources
 
 
-def _load_address_source(label: str, source: object, *, to_field: str) -> set[str]:
-    """The normalized addresses of one source from :func:`_address_sources`.
+def _load_address_source(
+    label: str,
+    source: object,
+    *,
+    to_field: str,
+    statuses: Collection[str] | None = None,
+    option: str = "to_field=",
+) -> tuple[set[str], list[str]]:
+    """The normalized addresses of one source from :func:`_address_sources`, and notes on how it was read.
+
+    A note says which column a ``.csv``/``.json`` file or DataFrame was read
+    from when it is not ``to_field``. ``option`` is how a message names the
+    setting for the column.
 
     Raises:
         DataError: the source cannot be read, or an entry is not one valid address.
     """
-    return _address_keys(_address_entries(label, source, to_field))
+    reader = _AddressReader(to_field, statuses, option)
+    reader.read(label, source)
+    return reader.keys(), reader.notes
 
 
-def _address_entries(label: str, source: object, to_field: str) -> list[tuple[str, str]]:
-    """The ``(where, value)`` entries of one address list source."""
-    entries: list[tuple[str, str]] = []
-    if isinstance(source, Path):
-        if not source.is_file():
+@dataclass
+class _AddressReader:
+    """Reads address list sources: entries to validate, and addresses taken from send logs as logged."""
+
+    to_field: str
+    statuses: Collection[str] | None = None  # for send logs; None means sent and uncertain
+    option: str = "to_field="
+    entries: list[tuple[str, str]] = field(default_factory=list)
+    logged: set[str] = field(default_factory=set)
+    notes: list[str] = field(default_factory=list)
+
+    def keys(self) -> set[str]:
+        return _address_keys(self.entries) | self.logged
+
+    def read(self, label: str, source: object) -> None:
+        if isinstance(source, Path):
+            self._read_file(label, source)
+        elif _is_frame(source):
+            self._read_records(label, load_recipients(source))
+        elif not isinstance(source, _Items):  # a list inside the list
+            for inner, item in _address_sources(source, label):
+                self.read(inner, item)
+        else:
+            self._read_items(label, source)
+
+    def _read_file(self, label: str, path: Path) -> None:
+        if not path.is_file():
             raise DataError(f"address list not found: {label}")
-        suffix = source.suffix.lower()
-        if suffix == ".txt":
-            for number, line in enumerate(_read_text(source).split("\n"), start=1):
+        suffix = path.suffix.lower()
+        if suffix == ".jsonl":
+            from .sendlog import _log_addresses  # sendlog imports this module
+
+            self.logged |= _log_addresses(path, self.statuses)
+        elif suffix == ".txt":
+            for number, line in enumerate(_read_text(path).split("\n"), start=1):
                 value = _without_invisible(line).strip()
                 if not value or value.startswith("#"):
                     continue
                 value = re.sub(r"\s+#.*$", "", value).rstrip(",;\t ")
                 if value:
-                    entries.append((f"{label}, line {number}", value))
-            return entries
-        if suffix not in {".csv", ".json"}:
-            raise DataError(f"{label}: unsupported address list type {suffix!r}; use .txt, .csv or .json")
-        _collect_records(load_recipients(source), to_field, label, entries)
-        return entries
-    if _is_frame(source):
-        _collect_records(load_recipients(source), to_field, label, entries)
-        return entries
-    if not isinstance(source, _Items):  # a list inside the list
-        for inner, item in _address_sources(source, label):
-            entries += _address_entries(inner, item, to_field)
-        return entries
-    for number, item in source.items:
-        where = f"{label}, item {number}"
-        if isinstance(item, Mapping):
-            if to_field not in item:
-                raise DataError(f"{where}: no {to_field!r} key")
-            value = _stringify(item[to_field], where).strip()
-        elif _is_missing(item):
-            continue
-        elif isinstance(item, bytes):
-            try:
-                value = item.decode("utf-8").strip()
-            except UnicodeDecodeError:
-                raise DataError(f"{where} is not UTF-8 text") from None
+                    self.entries.append((f"{label}, line {number}", value))
+        elif suffix in {".csv", ".json"}:
+            self._read_records(label, load_recipients(path))
         else:
-            value = str(item).strip()
-        if value:
-            entries.append((where, value))
-    return entries
+            raise DataError(
+                f"{label}: unsupported address list type {suffix!r}; use .txt, .csv, .json or a .jsonl send log"
+            )
+
+    def _read_records(self, label: str, records: list[Record]) -> None:
+        column = _address_column(records, self.to_field, label, self.option)
+        if column != self.to_field:
+            self.notes.append(f"{label}: addresses read from column {column!r}")
+        _collect_records(records, column, label, self.entries)
+
+    def _read_items(self, label: str, items: _Items) -> None:
+        for number, item in items.items:
+            where = f"{label}, item {number}"
+            if isinstance(item, Mapping):
+                if self.to_field not in item:
+                    raise DataError(f"{where}: no {self.to_field!r} key")
+                value = _stringify(item[self.to_field], where).strip()
+            elif _is_missing(item):
+                continue
+            elif isinstance(item, bytes):
+                try:
+                    value = item.decode("utf-8").strip()
+                except UnicodeDecodeError:
+                    raise DataError(f"{where} is not UTF-8 text") from None
+            else:
+                value = str(item).strip()
+            if value:
+                self.entries.append((where, value))
+
+
+def _address_column(records: Sequence[Mapping[str, str]], to_field: str, label: str, option: str) -> str:
+    """The column of an address list file that holds the addresses.
+
+    ``to_field`` when the first record has it; else the one column whose
+    name matches it ignoring case and surrounding spaces; else the only
+    column. Otherwise DataError lists the columns.
+    """
+    if not records or to_field in records[0]:
+        return to_field
+    columns = list(dict.fromkeys(name for record in records for name in record))
+    folded = [c for c in columns if c.strip().casefold() == to_field.strip().casefold()]
+    if len(folded) == 1:
+        return folded[0]
+    if len(columns) == 1:
+        return columns[0]
+    close = difflib.get_close_matches(to_field, columns, n=1) or [c for c in columns if "mail" in c.casefold()][:1]
+    hint = f" (did you mean {close[0]!r}?)" if close else ""
+    shown = ", ".join(columns[:20]) + (f" and {len(columns) - 20} more" if len(columns) > 20 else "")
+    raise DataError(f"{label}: no {to_field!r} column{hint}; name the address column with {option}. Columns: {shown}")
 
 
 def _address_keys(entries: Sequence[tuple[str, str]]) -> set[str]:

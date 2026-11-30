@@ -1424,3 +1424,85 @@ def test_a_row_skipped_at_validation_is_never_sent_later(people, fake_smtp, tmp_
     assert len(scans) == 2
     assert [(r.to, r.status) for r in report.results][0] == ("ann@example.org", "skipped")  # no message was built
     assert [m["To"] for m in fake_smtp.instances[-1].sent] == ["bo@example.org", "cy@example.org", "di@example.org"]
+
+
+def _wave_log(path):
+    from email_merge_tool.sendlog import SendLog
+
+    with SendLog(path) as log:
+        log.write(to="ann@example.org", status="sent")
+        log.write(to="bo@example.org", status="failed", smtp_code=554, enhanced_status="5.7.1")
+        log.write(to="cy@example.org", status="uncertain")
+    return path
+
+
+def test_include_keeps_people_sent_in_the_earlier_wave(people, fake_smtp, tmp_path):
+    invite = _wave_log(tmp_path / "invite.jsonl")
+    report = mail_merge(TPL, people, sender=SENDER, include=invite)
+    assert [(r.to, r.status, r.detail) for r in report.results] == [
+        ("ann@example.org", "dry_run", ""),
+        ("bo@example.org", "skipped", f"not in the earlier wave ({invite})"),
+        ("cy@example.org", "dry_run", ""),
+        ("di@example.org", "skipped", f"not in the earlier wave ({invite})"),
+    ]
+    log = tmp_path / "reminder.jsonl"
+    reminder = mail_merge(
+        TPL,
+        people,
+        sender=SENDER,
+        include=[invite],
+        exclude=["cy@example.org"],
+        dry_run=False,
+        transport=gmail(),
+        log_path=log,
+    )
+    assert [m["To"] for m in fake_smtp.instances[0].sent] == ["ann@example.org"]
+    assert reminder.skip_counts() == {f"not in the earlier wave ({invite})": 2, "excluded (exclude= list)": 1}
+    run = next(read_log(log, all_records=True))
+    assert run["options"]["include_sources"] == [str(invite)] and run["options"]["exclude_sources"] == ["exclude= list"]
+
+
+def test_include_that_matches_nobody_is_an_error(people, tmp_path):
+    other = tmp_path / "other.jsonl"
+    other.write_text(json.dumps({"to": "zed@example.org", "status": "sent"}) + "\n", encoding="utf-8")
+    with pytest.raises(
+        DataError, match="none of its 1 address\\(es\\) is in the recipient data; check that it is the log"
+    ):
+        mail_merge(TPL, people, sender=SENDER, include=other)
+    failed = tmp_path / "failed.jsonl"
+    failed.write_text(json.dumps({"to": "ann@example.org", "status": "failed"}) + "\n", encoding="utf-8")
+    with pytest.raises(DataError, match="it records nobody as sent, so nobody would get this message"):
+        mail_merge(TPL, people, sender=SENDER, include=failed)
+
+
+def test_exclude_field_names_the_column(people, tmp_path):
+    responded = tmp_path / "responded.csv"
+    responded.write_text("Address,when\nbo@example.org,May\n", encoding="utf-8")
+    with pytest.raises(DataError) as caught:
+        mail_merge(TPL, people, sender=SENDER, exclude=responded)
+    assert "name the address column with exclude_field= (--exclude-field). Columns: Address, when" in str(caught.value)
+    report = mail_merge(TPL, people, sender=SENDER, exclude=responded, exclude_field="Address")
+    assert report.skip_counts() == {f"excluded ({responded})": 1}
+    cased = tmp_path / "cased.csv"
+    cased.write_text("Email,when\nbo@example.org,May\n", encoding="utf-8")
+    report = mail_merge(TPL, people, sender=SENDER, exclude=cased)
+    assert report.skip_counts() == {f"excluded ({cased})": 1}
+    assert [i.message for i in report.issues] == [f"{cased}: addresses read from column 'Email'"]
+
+
+def test_exclude_a_log_by_status(people, tmp_path):
+    invite = _wave_log(tmp_path / "invite.jsonl")
+    report = mail_merge(TPL, people, sender=SENDER, exclude=invite)
+    assert [r.to for r in report.results if r.status == "skipped"] == ["ann@example.org", "cy@example.org"]
+    report = mail_merge(TPL, people, sender=SENDER, exclude=invite, exclude_statuses={"failed"})
+    assert [r.to for r in report.results if r.status == "skipped"] == ["bo@example.org"]
+    for statuses, message in [
+        ({"delivered"}, "exclude_statuses \\(--exclude-status\\): unknown status 'delivered'"),
+        (set(), "names no status"),
+    ]:
+        with pytest.raises(ValueError, match=message):
+            mail_merge(TPL, tmp_path / "missing.csv", sender=SENDER, exclude=invite, exclude_statuses=statuses)
+    with pytest.raises(ValueError, match="applies to send logs in exclude="):
+        mail_merge(TPL, people, sender=SENDER, exclude_statuses={"bounced"})
+    with pytest.raises(ValueError, match="exclude_field \\(--exclude-field\\) names the address column"):
+        mail_merge(TPL, people, sender=SENDER, exclude_field="Address")

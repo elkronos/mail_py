@@ -19,7 +19,7 @@ from . import __version__
 from .data import DataError
 from .experiment import HOLDOUT
 from .merge import MergeReport, Result, mail_merge
-from .sendlog import _scan
+from .sendlog import LOG_STATUSES, _scan
 from .templates import TemplateError, load_template
 from .transport import PRESETS, FatalSendError, RunStoppedError, SMTPConfig, SMTPTransport
 
@@ -118,7 +118,24 @@ def build_parser() -> argparse.ArgumentParser:
         "--exclude",
         action="append",
         metavar="FILE",
-        help="addresses to skip: .txt (one per line), .csv or .json; repeatable, all lists apply",
+        help="addresses to skip: .txt, .csv, .json or a .jsonl send log; repeatable, all lists apply",
+    )
+    g.add_argument(
+        "--exclude-field",
+        metavar="COLUMN",
+        help="address column of --exclude and --only-sent-in .csv/.json files (default: --to-field)",
+    )
+    g.add_argument(
+        "--exclude-status",
+        metavar="LIST",
+        help="statuses a --exclude send log contributes, comma-separated: sent, uncertain, failed, bounced "
+        "(default: sent,uncertain)",
+    )
+    g.add_argument(
+        "--only-sent-in",
+        action="append",
+        metavar="LOG",
+        help="send only to addresses LOG records as sent or uncertain, e.g. the first wave; repeatable",
     )
 
     g = p.add_argument_group("experiment")
@@ -282,6 +299,18 @@ def main(argv: Sequence[str] | None = None) -> int:
         parser.error("--max-failures must be 0 (never stop) or more")
     if args.max_size < 0:
         parser.error("--max-size must be 0 (no limit) or more")
+    statuses = None
+    if args.exclude_status is not None:
+        statuses = [s.strip() for s in args.exclude_status.split(",") if s.strip()]
+        unknown = [s for s in statuses if s not in LOG_STATUSES]
+        if unknown or not statuses:
+            parser.error(
+                f"--exclude-status takes {', '.join(LOG_STATUSES)}, separated by commas; got {args.exclude_status!r}"
+            )
+        if not args.exclude:
+            parser.error("--exclude-status applies to send logs given with --exclude; pass one")
+    if args.exclude_field is not None and not (args.exclude or args.only_sent_in):
+        parser.error("--exclude-field names the address column of --exclude or --only-sent-in files; pass one")
     variant_map: dict[str, str] | None = None
     if args.variant_map:
         variant_map = {}
@@ -320,6 +349,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             id_field=args.id_field,
             holdout_weight=args.holdout_weight,
             exclude=[Path(p) for p in args.exclude] if args.exclude else None,
+            exclude_field=args.exclude_field,
+            exclude_statuses=statuses,
+            include=[Path(p) for p in args.only_sent_in] if args.only_sent_in else None,
             log_path=args.log,
             resume=args.resume,
             retry_bounced=args.retry_bounced,

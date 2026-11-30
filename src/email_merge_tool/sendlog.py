@@ -30,7 +30,7 @@ import logging
 import os
 import re
 import sys
-from collections.abc import Iterator
+from collections.abc import Collection, Iterator
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from email import policy
@@ -445,6 +445,13 @@ class _LogState:
     #: Normalized address -> its latest ``sent``/``uncertain`` record (an
     #: orphan ``sending`` record counts, as ``uncertain``).
     latest_delivered: dict[str, dict[str, Any]] = field(default_factory=dict)
+    #: Status -> normalized addresses with a record of that status: ``sent``,
+    #: ``uncertain`` (orphans included), ``failed`` (stale bounces included),
+    #: ``bounced``, ``skipped``, ``dry_run``.
+    by_status: dict[str, set[str]] = field(default_factory=dict)
+    #: Records that only a send log holds: ``run`` and ``run_end``, ``sending``
+    #: records with a ``to``, and records with both ``to`` and ``status``.
+    log_records: int = 0
 
 
 def _scan(path: str | Path) -> _LogState:
@@ -459,6 +466,8 @@ def _scan(path: str | Path) -> _LogState:
             state.ignored += 1
             continue
         kind = record.get("type", "message")
+        if kind in ("run", "run_end", "sending") or "status" in record:
+            state.log_records += bool(kind in ("run", "run_end") or record.get("to"))
         if kind == "run":
             state.last_run, state.last_run_ended = record, False
         elif kind == "run_end":
@@ -481,6 +490,9 @@ def _count(state: _LogState, record: dict[str, Any], *, orphan: bool = False) ->
     if not to:
         return
     status = record.get("status")
+    named = "failed" if status in BOUNCED_STATUSES and not _still_bounced(record) else status
+    if isinstance(named, str):
+        state.by_status.setdefault(named, set()).update(_logged_keys(str(to)))
     if status in DELIVERED_STATUSES:
         for key in _logged_keys(str(to)):
             if orphan and key not in state.delivered:
@@ -499,6 +511,31 @@ def _count(state: _LogState, record: dict[str, Any], *, orphan: bool = False) ->
         accepted = record.get("accepted")
         for key in _logged_keys(str(to)):
             state.accepted_before[key] = [str(a) for a in accepted] if isinstance(accepted, list) else []
+
+
+#: The statuses an exclusion list can take from a send log.
+LOG_STATUSES = ("sent", "uncertain", "failed", "bounced")
+
+
+def _log_addresses(path: str | Path, statuses: Collection[str] | None = None) -> set[str]:
+    """Normalized addresses with a record of one of ``statuses`` in a send log, for an exclusion or include list.
+
+    ``None`` means ``sent`` and ``uncertain``, which resume skips. A
+    ``sending`` record without an outcome counts as ``uncertain``, and a
+    ``bounced`` record that is no longer a bounce by the current rule as
+    ``failed``. Addresses are taken as logged, the way resume reads them.
+
+    Raises:
+        DataError: the file holds records, and none of them is a send log's.
+    """
+    state = _scan(path)
+    if not state.log_records and Path(path).read_bytes().strip():
+        raise DataError(f"{path}: not an email-merge send log (no records with 'to' and 'status')")
+    wanted = DELIVERED_STATUSES if statuses is None else statuses
+    found: set[str] = set()
+    for status in wanted:
+        found |= state.by_status.get(status, set())
+    return found
 
 
 def _timestamp(value: object) -> datetime | None:

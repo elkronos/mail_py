@@ -36,7 +36,7 @@ from .data import (
 )
 from .experiment import HOLDOUT, Assignment, _check_options, _plan_arms, _record_status, _save
 from .message import _unsubscribe_uris, attachment_name, build_message, stamp_date, wire_bytes
-from .sendlog import SendLog, _LogState, _scan
+from .sendlog import LOG_STATUSES, SendLog, _LogState, _scan
 from .templates import (
     ADDRESS_HEADERS,
     Template,
@@ -228,6 +228,9 @@ def mail_merge(
     id_field: str | None = None,
     holdout_weight: float | str | None = None,
     exclude: object = None,
+    exclude_field: str | None = None,
+    exclude_statuses: Collection[str] | None = None,
+    include: object = None,
     log_path: str | Path | None = None,
     resume: bool = False,
     retry_bounced: bool = False,
@@ -320,10 +323,27 @@ def mail_merge(
             With it, ``seed`` works with a single template.
         exclude: Addresses to skip (e.g. people who already responded and
             people who opted out): a ``.txt``/``.csv``/``.json`` file, a
-            DataFrame, or a list of them, of addresses or of records. Every
-            list applies, and each skipped row names the list that excluded
-            it (``excluded (optouts.txt)``). Every entry must be a valid
-            address; see :func:`load_address_list`.
+            ``.jsonl`` send log (the addresses it records as ``sent`` or
+            ``uncertain``, or ``exclude_statuses``), a DataFrame, or a list
+            of them, of addresses or of records. Every list applies, and
+            each skipped row names the list that excluded it (``excluded
+            (optouts.txt)``). Every entry must be a valid address; see
+            :func:`load_address_list`.
+        exclude_field: The address column of ``exclude`` and ``include``
+            files and DataFrames, when it is not ``to_field``. By default
+            that column is used, or one with the same name in other letter
+            case, or the only column.
+        exclude_statuses: The log statuses a ``.jsonl`` send log in
+            ``exclude`` contributes: any of ``"sent"``, ``"uncertain"``,
+            ``"failed"`` and ``"bounced"``, e.g. ``{"bounced"}`` to skip the
+            addresses that bounced in another mailing. The default is
+            ``sent`` and ``uncertain``. A message whose outcome was never
+            logged counts as ``uncertain``.
+        include: Send only to these addresses, as for a reminder to the
+            people an earlier wave reached: the same kinds of sources as
+            ``exclude``. A send log contributes the addresses it records as
+            ``sent`` or ``uncertain``. Other rows are skipped as ``not in the
+            earlier wave``.
         log_path: JSON Lines send log (audit trail; required for ``resume``).
             If the file already records sent messages, ``resume=True`` is
             required, so running the same command twice cannot email
@@ -413,6 +433,12 @@ def mail_merge(
             :class:`FatalSendError` with ``report``; resume continues.
     """
     seed = _coerce_seed(seed)
+    statuses = _log_statuses(exclude_statuses, exclude)
+    if exclude_field is not None and (not exclude_field.strip() or (exclude is None and include is None)):
+        raise ValueError(
+            "exclude_field (--exclude-field) names the address column of exclude= or include= lists; "
+            + ("it is empty" if not exclude_field.strip() else "pass one of them")
+        )
     tpls = _as_templates(templates)
     _check_options(
         len(tpls),
@@ -482,11 +508,21 @@ def mail_merge(
     skip: dict[str, str] = {}  # excluded address -> the label of the first list holding it
     sources: dict[str, set[str]] = {}
     source_issues: list[Issue] = []
+    list_field = exclude_field or to_field
     if exclude is not None:
-        sources, source_issues = _load_sources(exclude, "exclude", to_field)
+        sources, source_issues = _load_sources(exclude, "exclude", list_field, statuses)
         for label, found in sources.items():
             for key in found:
                 skip.setdefault(key, label)
+    wave: set[str] | None = None  # with include: the addresses to send to
+    waves: dict[str, set[str]] = {}
+    if include is not None:
+        waves, include_issues = _load_sources(include, "include", list_field)
+        wave = set().union(*waves.values())
+        if not any(i.severity == "error" for i in include_issues):
+            include_issues += _include_issues(waves, keys)
+        source_issues += include_issues
+    wave_label = ", ".join(waves)
     already: Mapping[str, set[str | None]] = {}  # logged address -> the row keys it was sent for
     orphaned: set[str] = set()  # in `already` only through a 'sending' record without an outcome
     bounced: set[str] = set()  # resume skips these too, unless retry_bounced
@@ -511,7 +547,14 @@ def mail_merge(
     plan_issues: list[Issue] = []
     if not any(i.severity == "error" for i in issues):  # the address and placeholder columns exist
         rows, plan_issues = _plan(
-            rows, skip=skip, already=already, orphaned=orphaned, bounced=bounced, allow_duplicates=allow_duplicates
+            rows,
+            skip=skip,
+            include=wave,
+            include_label=wave_label,
+            already=already,
+            orphaned=orphaned,
+            bounced=bounced,
+            allow_duplicates=allow_duplicates,
         )
         issues += _row_issues(
             records,
@@ -521,9 +564,10 @@ def mail_merge(
             optional_fields=optional,
             skipped=[p.reason for p in rows],
         )
-    issues[:0] = source_issues
-    if exclude is not None and not source_issues:
+    issues[:0] = [i for i in source_issues if i.severity == "error"]
+    if exclude is not None and not any(i.severity == "error" and i.where == "exclude list" for i in source_issues):
         issues += _source_warnings(sources, keys, "exclude")
+    issues += [i for i in source_issues if i.severity != "error"]
     issues[:0] = [i for i in log_issues if i.severity == "error"]
     issues += [i for i in log_issues if i.severity != "error"]
     if sender and not is_valid_address(sender):
@@ -706,6 +750,8 @@ def mail_merge(
     planned, _ = _plan(
         rows,
         skip=skip,
+        include=wave,
+        include_label=wave_label,
         already=already,
         orphaned=orphaned,
         bounced=bounced,
@@ -753,6 +799,8 @@ def mail_merge(
             planned, _ = _plan(
                 rows,
                 skip=skip,
+                include=wave,
+                include_label=wave_label,
                 already=already,
                 orphaned=orphaned,
                 bounced=bounced,
@@ -818,6 +866,9 @@ def mail_merge(
                 "retry_bounced": retry_bounced,
                 "allow_duplicates": allow_duplicates,
                 "exclude_sources": list(sources),
+                "exclude_field": exclude_field,
+                "exclude_statuses": None if statuses is None else sorted(statuses),
+                "include_sources": list(waves) if include is not None else None,
             },
             planned=len(now),
         )
@@ -1104,8 +1155,32 @@ def _exception_text(exc: BaseException) -> str:
     return f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
 
 
-def _load_sources(value: object, purpose: str, to_field: str) -> tuple[dict[str, set[str]], list[Issue]]:
-    """Load each source of an ``exclude`` argument: ``{label: addresses}``, and an error for each that fails."""
+def _log_statuses(statuses: Collection[str] | None, exclude: object) -> frozenset[str] | None:
+    """``exclude_statuses`` checked: a set of :data:`LOG_STATUSES`, or None for the default."""
+    if statuses is None:
+        return None
+    named = frozenset([statuses] if isinstance(statuses, str) else statuses)
+    unknown = sorted(str(s) for s in named if s not in LOG_STATUSES)
+    if unknown:
+        raise ValueError(
+            f"exclude_statuses (--exclude-status): unknown status {unknown[0]!r}; "
+            "use sent, uncertain, failed or bounced"
+        )
+    if not named:
+        raise ValueError("exclude_statuses (--exclude-status) names no status; use sent, uncertain, failed or bounced")
+    if exclude is None:
+        raise ValueError("exclude_statuses (--exclude-status) applies to send logs in exclude= (--exclude); pass one")
+    return named
+
+
+def _load_sources(
+    value: object, purpose: str, to_field: str, statuses: Collection[str] | None = None
+) -> tuple[dict[str, set[str]], list[Issue]]:
+    """Load each source of an ``exclude`` or ``include`` argument: ``{label: addresses}``, and issues.
+
+    The issues are an error for each source that fails, and a warning for
+    each file or DataFrame read from a column other than ``to_field``.
+    """
     where = f"{purpose} list"
     try:
         listed = _address_sources(value, f"{purpose}= list")
@@ -1115,11 +1190,14 @@ def _load_sources(value: object, purpose: str, to_field: str) -> tuple[dict[str,
     issues = []
     for label, source in listed:
         try:
-            found = _load_address_source(label, source, to_field=to_field)
+            found, notes = _load_address_source(
+                label, source, to_field=to_field, statuses=statuses, option="exclude_field= (--exclude-field)"
+            )
         except DataError as exc:
             issues.append(Issue(None, "error", str(exc).replace("\n", "\n    "), where=where))
         else:
             sources.setdefault(label, set()).update(found)
+            issues += [Issue(None, "warning", note, where=where) for note in notes]
     if not listed:
         sources[f"{purpose}= list"] = set()
     return sources, issues
@@ -1136,6 +1214,33 @@ def _source_warnings(sources: Mapping[str, set[str]], keys: Collection[str], pur
         else:
             continue
         issues.append(Issue(None, "warning", note, where=f"{purpose} list"))
+    return issues
+
+
+def _include_issues(waves: Mapping[str, set[str]], keys: Collection[str]) -> list[Issue]:
+    """Errors when the ``include`` lists hold nobody, or nobody in the data; warnings for each list that does not."""
+    labels = ", ".join(waves)
+    wave = set().union(*waves.values())
+    if not wave:
+        text = f"{labels}: it records nobody as sent, so nobody would get this message"
+        return [Issue(None, "error", text, where="include list")]
+    if wave.isdisjoint(keys):
+        text = (
+            f"{labels}: none of its {len(wave)} address(es) is in the recipient data; check that it is the log "
+            "of the earlier wave"
+        )
+        return [Issue(None, "error", text, where="include list")]
+    if len(waves) == 1:
+        return []
+    issues = []
+    for label, found in waves.items():
+        if not found:
+            note = f"{label}: it holds no addresses"
+        elif found.isdisjoint(keys):
+            note = f"{label}: none of its {len(found)} address(es) is in the recipient data"
+        else:
+            continue
+        issues.append(Issue(None, "warning", note, where="include list"))
     return issues
 
 
@@ -1343,6 +1448,8 @@ def _envelope_sender(value: str) -> str:
 #: The skip detail of a row whose 'sending' record has no outcome in the log.
 ORPHANED = "may have been sent when an earlier run stopped (no outcome was logged)"
 ALREADY = "already in the send log"
+#: The skip detail of a row an ``include`` list leaves out, before the names of the lists.
+WAVE = "not in the earlier wave"
 BOUNCED = "bounced in an earlier run (retry_bounced or --retry-bounced sends to it again)"
 LIMITED = "limit reached"
 DAILY = "daily limit reached"
@@ -1369,6 +1476,8 @@ def _plan(
     rows: Sequence[_Planned],
     *,
     skip: Mapping[str, str],
+    include: Collection[str] | None = None,
+    include_label: str = "",
     already: Mapping[str, Collection[str | None]],
     orphaned: Collection[str],
     bounced: Collection[str],
@@ -1379,7 +1488,8 @@ def _plan(
     """``rows`` with each one's skip detail filled in (``reason``), None for a row to send, and warnings.
 
     The first that applies wins: excluded (``skip`` maps each excluded
-    address to the label of its list), a ``reason`` the row already has
+    address to the label of its list), not in ``include`` when it is given
+    (``include_label`` names its lists), a ``reason`` the row already has
     (set by an earlier call, before the row was validated: such a row has no
     message and is never sent), already in the send log, a
     'sending' record without an outcome (:data:`ORPHANED`), bounced, the
@@ -1408,6 +1518,8 @@ def _plan(
             reason = p.reason
         elif p.key in skip:
             reason = f"excluded ({skip[p.key]})"
+        elif include is not None and p.key not in include:
+            reason = f"{WAVE} ({include_label})"
         elif p.reason is not None:  # set when the row was planned, as for an arm not sent in this run
             reason = p.reason
         elif logged:

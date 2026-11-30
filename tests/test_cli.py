@@ -486,3 +486,37 @@ def test_cli_holdout_weight(files, capsys):
     out = capsys.readouterr().out
     assert code == 0 and "Assignment: invite=4, holdout=2" in out
     assert "Dry run: 4 message(s) ready, 2 skipped." in out
+
+
+def test_only_sent_in_and_exclude_status(files, fake_smtp, capsys, monkeypatch):
+    import email_merge_tool.cli as cli_module
+
+    calls = []
+    real = cli_module.mail_merge
+
+    def spy(*args, **kwargs):
+        calls.append(kwargs)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(cli_module, "mail_merge", spy)
+    invite = files / "invite.jsonl"
+    invite.write_text('{"to": "ann@example.org", "status": "sent"}\n', encoding="utf-8")
+    bounced = files / "other.jsonl"
+    bounced.write_text('{"to": "bo@example.org", "status": "failed"}\n', encoding="utf-8")
+    base = ["-t", str(files / "invite.txt"), "-d", str(files / "people.csv"), "--from", "t@example.org"]
+    code = main(
+        [*base, "--only-sent-in", str(invite), "--exclude", str(bounced), "--exclude-status", "failed, bounced"]
+    )
+    assert code == 0
+    assert calls[0]["include"] == [invite] and calls[0]["exclude_statuses"] == ["failed", "bounced"]
+    assert f"Skipped: 1 excluded ({bounced})" in capsys.readouterr().out
+    calls.clear()
+    for extra, message in [
+        (["--exclude", str(bounced), "--exclude-status", "sent,delivered"], "--exclude-status takes sent, uncertain"),
+        (["--exclude-status", "bounced"], "--exclude-status applies to send logs given with --exclude"),
+        (["--exclude-field", "Address"], "--exclude-field names the address column"),
+    ]:
+        with pytest.raises(SystemExit) as info:
+            main([*base, *extra])
+        assert info.value.code == 2 and message in capsys.readouterr().err
+    assert calls == []  # refused before any file was read

@@ -271,7 +271,7 @@ def test_address_list_sources(tmp_path):
     with pytest.raises(DataError, match="address list not found"):
         load_address_list(["missing.txt"])
     c = tmp_path / "c.csv"
-    c.write_text("Email Address\nann@example.org\n", encoding="utf-8")
+    c.write_text("Email Address,name\nann@example.org,Ann\n", encoding="utf-8")
     with pytest.raises(DataError, match="no 'email' column"):
         load_address_list(c)
 
@@ -409,3 +409,68 @@ def test_data_file_names_are_never_addresses(tmp_path, monkeypatch):
     with pytest.raises(DataError, match="optouts: unsupported address list type ''"):
         load_address_list(["optouts"])  # an existing file, even without a suffix
     assert load_address_list(["bo@example.org", ["cy@example.org"]]) == {"bo@example.org", "cy@example.org"}
+
+
+def _send_log(path):
+    from email_merge_tool.sendlog import SendLog
+
+    with SendLog(path) as log:
+        log.write(type="run", run_id="r1")
+        log.write(to="ann@example.org", status="sent")
+        log.write(to="Bo <bo@example.org>", status="uncertain")
+        log.write(to="cy@example.org", status="failed", smtp_code=554, enhanced_status="5.7.1")
+        log.write(to="di@example.org", status="bounced", smtp_code=550, enhanced_status="5.1.1")
+        log.write(to="ed@example.org", status="bounced", smtp_code=550, enhanced_status="5.1.90")  # a daily limit
+        log.write(to="fay@example.org", status="skipped", detail="limit reached")
+        log.write(type="sending", to="gus@example.org", message_id="<1@example.org>")  # no outcome followed
+    return path
+
+
+def test_send_log_as_an_address_list(tmp_path):
+    log = _send_log(tmp_path / "invite.jsonl")
+    assert load_address_list(log) == {"ann@example.org", "bo@example.org", "gus@example.org"}
+    assert load_address_list(log, statuses={"bounced"}) == {"di@example.org"}
+    assert load_address_list(log, statuses={"failed", "bounced"}) == {
+        "cy@example.org",
+        "di@example.org",
+        "ed@example.org",
+    }
+    assert load_address_list(log, statuses={"sent"}) == {"ann@example.org"}  # gus is uncertain, not sent
+    assert load_address_list([str(log), "zed@example.org"], statuses={"uncertain"}) == {
+        "bo@example.org",
+        "gus@example.org",
+        "zed@example.org",
+    }
+
+
+def test_jsonl_that_is_not_a_send_log_is_an_error(tmp_path):
+    other = tmp_path / "people.jsonl"
+    other.write_text(
+        '{"email": "ann@example.org"}\n{"email": "bo@example.org", "status": "active"}\n', encoding="utf-8"
+    )
+    with pytest.raises(DataError, match="people.jsonl: not an email-merge send log"):
+        load_address_list(other)
+    empty = tmp_path / "new.jsonl"
+    empty.write_text("", encoding="utf-8")
+    assert load_address_list(empty) == set()
+
+
+def test_address_column_by_case_or_single_column(tmp_path):
+    cased = tmp_path / "cased.csv"
+    cased.write_text("Name, Email \nAnn,ann@example.org\n", encoding="utf-8")
+    assert load_address_list(cased) == {"ann@example.org"}
+    single = tmp_path / "single.csv"
+    single.write_text("Email Address\nbo@example.org\n", encoding="utf-8")
+    assert load_address_list(single) == {"bo@example.org"}
+    two = tmp_path / "two.csv"
+    two.write_text("Address,name\ncy@example.org,Cy\n", encoding="utf-8")
+    with pytest.raises(DataError) as caught:
+        load_address_list(two)
+    assert str(caught.value) == (
+        f"{two}: no 'email' column; name the address column with to_field=. Columns: Address, name"
+    )
+    assert load_address_list(two, to_field="Address") == {"cy@example.org"}
+    mailish = tmp_path / "mailish.json"
+    mailish.write_text(json.dumps([{"e-mail": "di@example.org", "name": "Di"}]), encoding="utf-8")
+    with pytest.raises(DataError, match=r"no 'email' column \(did you mean 'e-mail'\?\)"):
+        load_address_list(mailish)

@@ -184,12 +184,28 @@ To remind only non-responders:
 email-merge -t reminder.txt -d panel.csv --exclude responded.txt --send --log reminder1.jsonl
 ```
 
-`--exclude` accepts a `.txt` file with one address per line, or a `.csv` or
-`.json` file with the address column. In a `.txt` file, blank lines, `#`
-comment lines, trailing `# comments`, and trailing commas or semicolons left
-by spreadsheet exports are ignored. Every other entry must be one valid
-address: a line such as `ann@example.org, responded` stops the run with its
-line number, because an entry that matches nobody would exclude nobody.
+`--exclude` accepts a `.txt` file with one address per line, a `.csv` or
+`.json` file with an address column, or a `.jsonl` send log. In a `.txt`
+file, blank lines, `#` comment lines, trailing `# comments`, and trailing
+commas or semicolons left by spreadsheet exports are ignored. Every other
+entry must be one valid address: a line such as `ann@example.org,
+responded` stops the run with its line number, because an entry that
+matches nobody would exclude nobody.
+
+In a `.csv` or `.json` file, the address column is the one named like
+`--to-field` (`email`), in any letter case, or the only column of the file.
+Otherwise name it with `--exclude-field COLUMN` (`exclude_field=`); the
+error lists the file's columns. A column found by its letter case gets a
+warning, so you can see which one was read.
+
+A send log excludes the addresses it records as `sent` or `uncertain`, the
+same ones `--resume` skips; a message whose outcome was never logged counts
+as `uncertain`. `--exclude-status` (`exclude_statuses=`) picks other
+statuses, for example the addresses that bounced in another mailing:
+
+```bash
+email-merge -t news.txt -d members.csv --exclude spring.jsonl --exclude-status bounced ...
+```
 
 Give `--exclude` once per list; every list applies. Also honor opt-outs:
 keep a suppression list of people who unsubscribed or asked not to be
@@ -213,6 +229,20 @@ empty, or holds nobody in the recipient data, gets a warning naming it.
 In Python, `exclude=` takes one source or a list of them: file paths,
 DataFrames, lists, addresses and records (dicts), as in
 `exclude=["optouts.txt", "responded.csv"]`. A string that ends in `.txt`,
-`.csv` or `.json`, or names an existing file, is read as a file, never as
-an address. `MergeReport.skip_counts()` gives the same counts as a dict.
-Use a *new* log for each wave.
+`.csv`, `.json` or `.jsonl`, or names an existing file, is read as a file,
+never as an address. `MergeReport.skip_counts()` gives the same counts as a
+dict. Use a *new* log for each wave.
+
+A reminder often goes only to the people the first wave reached.
+`--only-sent-in LOG` (`include=` in Python) sends to the addresses that log
+records as `sent` or `uncertain`, and skips every other row as `not in the
+earlier wave`:
+
+```bash
+email-merge -t reminder.txt -d panel.csv --only-sent-in invite.jsonl --exclude responded.txt \
+    --send --log reminder1.jsonl
+```
+
+It is repeatable, and `include=` takes the same kinds of lists as
+`exclude=`. An include list that records nobody, or nobody in the recipient
+data (probably another mailing's log), stops the run.
