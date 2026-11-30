@@ -130,6 +130,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="assignment table (CSV); if FILE exists its arms are kept and new people are added as a new block",
     )
     g.add_argument(
+        "--exclude-before-assignment",
+        action="store_true",
+        help="with --seed, leave people --exclude lists out of the assignment and the table (eligibility screens)",
+    )
+    g.add_argument(
         "--variants-from",
         metavar="FILE",
         help="take each row's arm from this assignment table instead of --seed (read only), e.g. for a reminder",
@@ -281,6 +286,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             assignments_path=args.assignments,
             variants_from=args.variants_from,
             variant_map=variant_map,
+            exclude_before_assignment=args.exclude_before_assignment,
             exclude=[Path(p) for p in args.exclude] if args.exclude else None,
             log_path=args.log,
             resume=args.resume,

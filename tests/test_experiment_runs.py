@@ -2,16 +2,19 @@
 
 import csv
 import json
+import smtplib
 
 import pytest
 
 from email_merge_tool import (
+    AccountRefusedError,
     DataError,
     SMTPConfig,
     SMTPTransport,
     Template,
     assign_variants,
     design_path,
+    experiment,
     mail_merge,
     read_assignments,
 )
@@ -292,3 +295,76 @@ def test_variants_from_without_a_map_uses_the_arm_names(tmp_path):
     run(panel(6), path)
     report = mail_merge([CONTROL, PERSONAL], panel(6), sender=SENDER, variants_from=path)
     assert {r.to: r.variant for r in report.results} == arms(path)
+
+
+def statuses(path):
+    return {r["address"]: r["status"] for r in read_assignments(path)}
+
+
+def test_table_records_contact_status(tmp_path, fake_smtp):
+    path, log = tmp_path / "assignments.csv", tmp_path / "log.jsonl"
+    rows = panel(6)
+    fake_smtp.failures = [None, smtplib.SMTPDataError(554, b"5.7.1 message content rejected")]
+    send = dict(log_path=log, dry_run=False, transport=gmail(), exclude=["p1@example.org"])
+    report = run(rows, path, limit=3, **send)
+    assert [r.status for r in report.results] == ["sent", "skipped", "failed", "sent", "skipped", "skipped"]
+    assert statuses(path) == {
+        "p0@example.org": "sent",
+        "p1@example.org": "excluded",
+        "p2@example.org": "failed",
+        "p3@example.org": "sent",
+        "p4@example.org": "not_sent",
+        "p5@example.org": "not_sent",
+    }
+    run(rows, path, resume=True, **send)
+    assert statuses(path) == {a: "excluded" if a == "p1@example.org" else "sent" for a in statuses(path)}
+    table = path.read_bytes()
+    run(rows, path, exclude=["p1@example.org"])  # a dry run changes nothing
+    assert path.read_bytes() == table
+
+
+def test_status_written_when_run_stops(tmp_path, fake_smtp):
+    path, log = tmp_path / "assignments.csv", tmp_path / "log.jsonl"
+    fake_smtp.failures = [None, smtplib.SMTPDataError(550, b"5.4.5 Daily user sending limit exceeded")]
+    with pytest.raises(AccountRefusedError):
+        run(panel(4), path, log_path=log, dry_run=False, transport=gmail())
+    assert list(statuses(path).values()) == ["sent", "failed", "not_sent", "not_sent"]
+
+
+def test_status_that_cannot_be_written_is_only_logged(tmp_path, fake_smtp, monkeypatch, caplog):
+    path, log = tmp_path / "assignments.csv", tmp_path / "log.jsonl"
+    run(panel(4), path)  # the table exists, so the real run does not write it before sending
+
+    def refuse(target, text):
+        raise PermissionError(13, "Permission denied", str(target))
+
+    monkeypatch.setattr(experiment, "_replace_file", refuse)
+    report = run(panel(4), path, log_path=log, dry_run=False, transport=gmail())
+    assert report.sent == 4 and set(statuses(path).values()) == {"not_sent"}
+    assert "could not record contact status" in caplog.text
+    fake_smtp.failures = [smtplib.SMTPDataError(550, b"5.4.5 Daily user sending limit exceeded")]
+    with pytest.raises(AccountRefusedError):  # the run's own error is the one raised
+        run(panel(4), path, log_path=tmp_path / "other.jsonl", dry_run=False, transport=gmail())
+
+
+def test_exclude_before_assignment(tmp_path):
+    path = tmp_path / "assignments.csv"
+    rows = panel(14)  # 7 per stratum
+    excluded = ["p0@example.org", "p3@example.org"]  # one from each stratum
+    report = run(rows, path, exclude=excluded, exclude_before_assignment=True)
+    assert set(statuses(path)) == {r["email"] for r in rows} - set(excluded)
+    assert [n for _, _, n in report.balance()] == [3, 3, 3, 3]  # exact among the 12 left
+    assert len(report.assignments) == 12
+    for r in report.results:
+        if r.to in excluded:
+            assert (r.status, r.detail.split(" (")[0], r.variant) == ("skipped", "excluded", None)
+    assert json.loads(design_path(path).read_text(encoding="utf-8"))["exclude_before_assignment"] is True
+    with pytest.raises(ValueError, match=r"exclude_before_assignment .* exclude was not given"):
+        run(rows, tmp_path / "other.csv", exclude_before_assignment=True)
+
+
+def test_unchanged_table_is_not_rewritten(tmp_path, monkeypatch):
+    path = tmp_path / "assignments.csv"
+    run(panel(6), path)
+    monkeypatch.setattr(experiment, "_replace_file", lambda *args: pytest.fail("rewrote an unchanged file"))
+    run(panel(6), path)

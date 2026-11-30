@@ -428,3 +428,10 @@ def test_cli_variants_from(files, capsys):
         main([*reminder, "--from", "t@example.org", "--variants-from", str(table), "--variant-map", "invite"])
     assert info.value.code == 2
     assert "--variant-map needs ARM=TEMPLATE" in capsys.readouterr().err
+
+
+def test_cli_exclude_before_assignment_needs_exclude(files, capsys):
+    args = _two_arms(files, [("Bio", "b")] * 4)
+    code = main([*args, "--from", "t@example.org", "--seed", "1", "--exclude-before-assignment"])
+    assert code == 2
+    assert "exclude_before_assignment (--exclude-before-assignment)" in capsys.readouterr().err

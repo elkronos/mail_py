@@ -36,10 +36,11 @@ import csv
 import hashlib
 import io
 import json
+import logging
 import math
 import numbers
 import random
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from decimal import Decimal
@@ -50,6 +51,8 @@ from typing import Any
 from . import _files, _spreadsheet
 from .data import DataError, Issue, normalize_address
 from .templates import Template, template_sha256
+
+logger = logging.getLogger(__name__)
 
 __all__ = [
     "ALGORITHM",
@@ -359,8 +362,10 @@ def assign_variants(
 #: Column names of the assignment table; a strata column may not use one.
 RESERVED_COLUMNS = ("address", "address_key", "id", "cluster", "variant", "seed", "block", "status")
 
-#: Table statuses. ``not_sent`` is where every unit starts; the others
-#: record what real sends did (see the Experiments guide).
+#: Table statuses. ``not_sent`` is where every participant starts; the others
+#: record what real sends did: ``sent`` and ``uncertain`` (the message may
+#: have arrived) are final, ``failed``, ``bounced`` and ``excluded`` (skipped by
+#: an exclusion list) change with a later run.
 TABLE_STATUSES = ("not_sent", "sent", "uncertain", "failed", "bounced", "excluded")
 
 
@@ -477,9 +482,9 @@ def _save(table: _Table | None) -> None:
         return
     for path, text in ((table.path, table.text()), (design_path(table.path), table.design_text())):
         try:
-            if path.read_text(encoding="utf-8") == text:
+            if path.read_bytes() == text.encode("utf-8"):
                 continue
-        except (OSError, UnicodeDecodeError):
+        except OSError:
             pass
         _replace_file(path, text)
 
@@ -740,6 +745,8 @@ def _check_options(
     assignments_path: object,
     variants_from: object = None,
     variant_map: Mapping[str, str] | None = None,
+    exclude_before_assignment: bool = False,
+    exclude: object = None,
 ) -> None:
     """Refuse experiment options that contradict each other or that the chosen design would ignore.
 
@@ -771,6 +778,7 @@ def _check_options(
             ("strata (--strata)", bool(strata)),
             ("weights (--weights)", weights is not None),
             ("assignments_path (--assignments)", assignments_path is not None),
+            ("exclude_before_assignment (--exclude-before-assignment)", exclude_before_assignment),
         )
         if given
     ]
@@ -784,6 +792,11 @@ def _check_options(
         raise ValueError(f"{listed} only apply to random assignment, which needs seed (--seed){where}")
     if seed is None:
         return
+    if exclude_before_assignment and exclude is None:
+        raise ValueError(
+            "exclude_before_assignment (--exclude-before-assignment) leaves the addresses of exclude (--exclude) "
+            "out of the assignment, and exclude was not given"
+        )
     _seed_text(seed)
     if template_count < 2:
         raise ValueError(
@@ -823,13 +836,17 @@ def _plan_arms(
     assignments_path: str | Path | None = None,
     variants_from: str | Path | None = None,
     variant_map: Mapping[str, str] | None = None,
+    excluded: Collection[str] = frozenset(),
+    exclude_before_assignment: bool = False,
 ) -> _ArmPlan:
     """Decide each record's arm for ``mail_merge``: random (``seed``), from a column, from a table, or the one template.
 
     With ``seed`` and an ``assignments_path`` that exists, the table's arms are
     kept: its settings must match this run's, and units not in it are
     randomized as a new block and added. The table is not written here (see
-    :func:`_save`). Problems are returned as issues: errors stop the run.
+    :func:`_save`). With ``exclude_before_assignment``, units not in the
+    table whose every address is in ``excluded`` are left out: they get no
+    arm and no table row. Problems are returned as issues: errors stop the run.
     """
     count = len(records)
     plan = _ArmPlan([None] * count, [None] * count, [None] * count, [None] * count)
@@ -843,6 +860,7 @@ def _plan_arms(
             strata=strata,
             weights=weights,
             assignments_path=assignments_path,
+            excluded=excluded if exclude_before_assignment else None,
         )
     elif variants_from is not None:
         _table_arms(plan, records, tpls, to_field=to_field, path=Path(variants_from), variant_map=variant_map)
@@ -970,6 +988,7 @@ def _random_arms(
     strata: str | Sequence[str] | None,
     weights: Sequence[Weight] | None,
     assignments_path: str | Path | None,
+    excluded: Collection[str] | None,
 ) -> None:
     seed_text = _seed_text(seed)
     arms = list(tpls)
@@ -981,6 +1000,7 @@ def _random_arms(
         plan.issues += [Issue(row, "error", text, where="assignment") for row, text in units.problems]
         return
     design = _design(tpls, seed_text=seed_text, arms=arms, weights=fractions, strata=strata_cols, to_field=to_field)
+    design["exclude_before_assignment"] = excluded is not None
     path = Path(assignments_path) if assignments_path is not None else None
     existing: _Table | None = None
     if path is not None:
@@ -1010,6 +1030,12 @@ def _random_arms(
             kept[index] = row
         else:
             fresh.append(index)
+    if excluded is not None:  # leave out new units whose every address is excluded: no arm, no table row
+        addresses: dict[str, set[str]] = {}
+        for index in fresh:
+            addresses.setdefault(units.unit[index], set()).add(units.address[index])
+        out = {unit for unit, found in addresses.items() if all(a in excluded for a in found)}
+        fresh = [index for index in fresh if units.unit[index] not in out]
     block = max((row.block for row in frozen.values()), default=0) + 1
     drawn: dict[int, Assignment] = {}
     if fresh:
@@ -1201,3 +1227,74 @@ def _block_warnings(
                 )
             )
     return issues
+
+
+#: How far contact went, for a participant with several rows in one run: the highest wins.
+_CONTACT_RANK = {"excluded": 1, "bounced": 2, "failed": 3, "uncertain": 4, "sent": 5}
+
+#: Skip details (the text before " (") that say something about contact.
+_SKIP_STATUS = {
+    "excluded": "excluded",
+    "bounced in an earlier run": "bounced",
+    "may have been sent when an earlier run stopped": "uncertain",
+}
+_ALREADY = "already in the send log"
+
+
+def _contact_status(result: Any, logged: Callable[[], Mapping[str, Mapping[str, Any]]]) -> str | None:
+    """The table status a send's result gives, or None for a result that says nothing about contact."""
+    if result.status in _CONTACT_RANK:
+        return str(result.status)
+    if result.status != "skipped":
+        return None  # dry_run
+    head = str(result.detail or "").split(" (", 1)[0]
+    if head == _ALREADY:
+        record = logged().get(normalize_address(result.to), {})
+        status = record.get("status")
+        return str(status) if status in ("sent", "uncertain") else "sent"
+    return _SKIP_STATUS.get(head)
+
+
+def _record_status(table: _Table | None, results: Sequence[Any], log_path: str | Path | None) -> None:
+    """Record in the table how far a real run got with each participant, and rewrite it if anything changed.
+
+    ``sent`` and ``uncertain`` are final; otherwise the latest outcome
+    replaces the earlier one. Results that say nothing about contact (dry
+    runs, the holdout, a limit reached) change nothing. A failure to read
+    the log or write the table is logged as a warning and never raised, so
+    it cannot hide the outcome of the run.
+    """
+    if table is None or not results:
+        return
+    try:
+        cache: list[Mapping[str, Mapping[str, Any]]] = []
+
+        def logged() -> Mapping[str, Mapping[str, Any]]:
+            if not cache:
+                from .sendlog import delivered_records
+
+                cache.append(delivered_records(log_path) if log_path is not None else {})
+            return cache[0]
+
+        best: dict[str, str] = {}
+        for result in results:
+            status = _contact_status(result, logged)
+            if status is None:
+                continue
+            pid = getattr(result, "id", None)
+            key = pid if table.key == "id" and pid else normalize_address(result.to)
+            if key not in table.rows:
+                continue
+            if _CONTACT_RANK[status] > _CONTACT_RANK.get(best.get(key, ""), 0):
+                best[key] = status
+        changed = False
+        for key, status in best.items():
+            row = table.rows[key]
+            if row.status in ("sent", "uncertain") or row.status == status:
+                continue
+            row.status = status
+            changed = True
+        if changed:
+            _save(table)
+    except Exception as exc:  # noqa: BLE001 - the run's own outcome or error must reach the caller
+        logger.warning("could not record contact status in %s: %s", table.path, exc)

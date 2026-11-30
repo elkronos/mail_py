@@ -33,7 +33,7 @@ from .data import (
     normalize_address,
     validate_recipients,
 )
-from .experiment import Assignment, _check_options, _plan_arms, _save
+from .experiment import Assignment, _check_options, _plan_arms, _record_status, _save
 from .message import _unsubscribe_uris, attachment_name, build_message, stamp_date, wire_bytes
 from .sendlog import SendLog, _LogState, _scan
 from .templates import (
@@ -217,6 +217,7 @@ def mail_merge(
     assignments_path: str | Path | None = None,
     variants_from: str | Path | None = None,
     variant_map: Mapping[str, str] | None = None,
+    exclude_before_assignment: bool = False,
     exclude: object = None,
     log_path: str | Path | None = None,
     resume: bool = False,
@@ -288,6 +289,10 @@ def mail_merge(
             gets in this run, e.g. ``{"control": "reminder_a", "personal":
             "reminder_b"}``; ``""`` sends that arm nothing. It must name every
             arm of the table. Without it, each arm must be a template's name.
+        exclude_before_assignment: With ``seed``, leave people whose every
+            address is in ``exclude`` out of the random assignment and the
+            table, as for an eligibility screen. By default they are assigned
+            and recorded as ``excluded`` when a send skips them.
         exclude: Addresses to skip (e.g. people who already responded and
             people who opted out): a ``.txt``/``.csv``/``.json`` file, a
             DataFrame, or a list of them, of addresses or of records. Every
@@ -393,6 +398,8 @@ def mail_merge(
         assignments_path=assignments_path,
         variants_from=variants_from,
         variant_map=variant_map,
+        exclude_before_assignment=exclude_before_assignment,
+        exclude=exclude,
     )
     records = load_recipients(recipients)
     if resume and log_path is None:
@@ -533,6 +540,8 @@ def mail_merge(
         assignments_path=assignments_path,
         variants_from=variants_from,
         variant_map=variant_map,
+        excluded=skip,
+        exclude_before_assignment=exclude_before_assignment,
     )
     if resume and log_path is not None:
         arms.issues += _arm_changes(records, arms.labels, state.latest_delivered, to_field)
@@ -729,6 +738,7 @@ def mail_merge(
             report.results.append(result)
             if progress is not None:
                 progress(result)
+        _record_status(arms.table, report.results, log_path)
         return report
 
     active: Transport = DryRunTransport(output_dir)
@@ -754,6 +764,7 @@ def mail_merge(
                 "variant_field": variant_field,
                 "variants_from": None if variants_from is None else str(variants_from),
                 "variant_map": None if variant_map is None else dict(variant_map),
+                "exclude_before_assignment": exclude_before_assignment,
                 "limit": limit,
                 "daily_limit": daily_limit,
                 "resume": resume,
@@ -873,6 +884,8 @@ def mail_merge(
         try:
             _close(active, report, finished)
         finally:
+            if not dry_run:  # never raises: a failure to update the table is logged
+                _record_status(arms.table, report.results, log_path)
             if log is not None:
                 _end_run(log, run_id, report, stopped)
                 log.close()
