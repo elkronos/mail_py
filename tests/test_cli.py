@@ -1,3 +1,4 @@
+import re
 import signal
 import smtplib
 import sys
@@ -364,3 +365,34 @@ def test_ctrl_c_before_sending_says_nothing_was_sent(files, capsys, monkeypatch)
     send = [a for a in _send_args(files, "--log", str(files / "sent.jsonl")) if a != "--yes"]
     assert main(send) == 130
     assert capsys.readouterr().err.endswith("Interrupted; nothing was sent.\n")
+
+
+def _two_arms(files, rows):
+    (files / "b.txt").write_text("Subject: Hello\n\nHello\n", encoding="utf-8")
+    text = "email,first_name,dept,arm\n" + "".join(f"p{i}@example.org,P{i},{d},{a}\n" for i, (d, a) in enumerate(rows))
+    (files / "people.csv").write_text(text, encoding="utf-8")
+    return ["-t", str(files / "invite.txt"), "-t", str(files / "b.txt"), "-d", str(files / "people.csv")]
+
+
+def test_cli_prints_balance_by_stratum(files, capsys):
+    args = _two_arms(files, [("Bio", "b")] * 4 + [("Chem", "b")] * 2)
+    code = main([*args, "--from", "t@example.org", "--seed", "1", "--strata", "dept", "--weights", "1/2,0.5"])
+    out = capsys.readouterr().out
+    assert code == 0
+    assert "Assignment: b=3, invite=3\n  dept=Bio: b=2, invite=2\n  dept=Chem: b=1, invite=1\n" in out
+
+
+def test_cli_lists_arms_with_nobody_and_marks_a_variant_field(files, capsys):
+    args = _two_arms(files, [("Bio", "b")])
+    assert main([*args, "--from", "t@example.org", "--seed", "1"]) == 0
+    assert re.search(r"Assignment: b=(0, invite=1|1, invite=0)\n", capsys.readouterr().out)
+    assert main([*args, "--from", "t@example.org", "--variant-field", "arm"]) == 0
+    assert "Assignment: b=1, invite=0 (from --variant-field arm)" in capsys.readouterr().out
+
+
+def test_cli_seed_with_one_template_exits_2(files, capsys):
+    code = main(
+        ["-t", str(files / "invite.txt"), "-d", str(files / "people.csv"), "--from", "t@x.example", "--seed", "1"]
+    )
+    assert code == 2
+    assert "seed (--seed) randomizes between several templates" in capsys.readouterr().err

@@ -234,6 +234,16 @@ def sent_addresses(path: str | Path) -> set[str]:
     return set(_scan(path).delivered)
 
 
+def delivered_records(path: str | Path) -> dict[str, dict[str, Any]]:
+    """The latest ``sent`` or ``uncertain`` record of each normalized address in the log.
+
+    A ``sending`` record without an outcome counts as ``uncertain``.
+    Experiments use it to check that a resumed run gives everyone the
+    variant the log records for them.
+    """
+    return _scan(path).latest_delivered
+
+
 def bounced_addresses(path: str | Path) -> set[str]:
     """Normalized addresses with a ``"bounced"`` record in the log: mailboxes the server refused for good.
 
@@ -432,6 +442,9 @@ class _LogState:
     #: Address -> the ``accepted`` list of its latest ``failed`` or
     #: ``bounced`` record: the Cc and Bcc recipients who got that message.
     accepted_before: dict[str, list[str]] = field(default_factory=dict)
+    #: Normalized address -> its latest ``sent``/``uncertain`` record (an
+    #: orphan ``sending`` record counts, as ``uncertain``).
+    latest_delivered: dict[str, dict[str, Any]] = field(default_factory=dict)
 
 
 def _scan(path: str | Path) -> _LogState:
@@ -473,6 +486,7 @@ def _count(state: _LogState, record: dict[str, Any], *, orphan: bool = False) ->
             if orphan and key not in state.delivered:
                 state.orphaned.add(key)
             state.delivered.setdefault(key, set()).add(record.get("row_key"))
+            state.latest_delivered[key] = record
         when = _timestamp(record.get("timestamp"))
         if when is not None:
             state.recent.append((when, _recipients(record)))

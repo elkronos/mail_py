@@ -19,7 +19,7 @@ from email.errors import MessageError
 from email.message import EmailMessage
 from email.utils import getaddresses
 from pathlib import Path
-from typing import NamedTuple
+from typing import Any, NamedTuple
 
 from .data import (
     DataError,
@@ -32,7 +32,7 @@ from .data import (
     normalize_address,
     validate_recipients,
 )
-from .experiment import Assignment, assign_variants, write_assignments
+from .experiment import Assignment, _check_options, _plan_arms, _save
 from .message import _unsubscribe_uris, attachment_name, build_message, stamp_date, wire_bytes
 from .sendlog import SendLog, _LogState, _scan
 from .templates import (
@@ -149,6 +149,18 @@ class MergeReport:
     @property
     def bounced(self) -> int:
         return self.count("bounced")
+
+    def balance(self) -> list[tuple[tuple[str, ...], str, int]]:
+        """How many recipients each arm has in each stratum, from :attr:`assignments`.
+
+        Returns:
+            ``(stratum values, arm, recipients)`` tuples, sorted; arms with
+            nobody in a stratum are left out.
+        """
+        counts: dict[tuple[tuple[str, ...], str], int] = {}
+        for a in self.assignments:
+            counts[a.stratum, a.variant] = counts.get((a.stratum, a.variant), 0) + 1
+        return sorted((stratum, arm, n) for (stratum, arm), n in counts.items())
 
     def summary(self) -> str:
         statuses = ("sent", "dry_run", "failed", "bounced", "uncertain", "skipped")
@@ -339,6 +351,14 @@ def mail_merge(
     """
     seed = _coerce_seed(seed)
     tpls = _as_templates(templates)
+    _check_options(
+        len(tpls),
+        seed=seed,
+        strata=strata,
+        weights=weights,
+        variant_field=variant_field,
+        assignments_path=assignments_path,
+    )
     records = load_recipients(recipients)
     if resume and log_path is None:
         raise ValueError("resume=True needs log_path")
@@ -355,10 +375,6 @@ def mail_merge(
             f"envelope_from needs a transport whose send() takes envelope_from, and {type(transport).__name__}'s "
             "does not (SMTPTransport's does)"
         )
-    if seed is not None and variant_field is not None:
-        raise ValueError("use either seed (random assignment) or variant_field (pre-assigned), not both")
-    if len(tpls) > 1 and seed is None and variant_field is None:
-        raise ValueError("several templates given: pass seed= for random assignment, or variant_field=")
     if limit is not None and limit < 0:
         raise ValueError("limit must be >= 0")
     if daily_limit is not None and daily_limit < 0:
@@ -467,12 +483,6 @@ def mail_merge(
     clash = _repeated_name(shared_names, 0)
     if clash:
         issues.append(Issue(None, "warning", _clash_note(clash), where="attachments"))
-    if variant_field and not any(i.severity == "error" for i in issues):
-        for row, record in enumerate(records, start=1):
-            if record[variant_field] not in tpls:
-                issues.append(
-                    Issue(row, "error", f"{variant_field}={record[variant_field]!r} is not one of {sorted(tpls)}")
-                )
 
     # Render every message now, so template problems surface before sending.
     report = MergeReport(issues=[i for i in issues if i.severity == "warning"])
@@ -482,24 +492,39 @@ def mail_merge(
     for issue in report.issues:  # so a caller of the API sees them before anything is sent
         logger.warning("%s", issue)
 
-    if len(tpls) > 1 and seed is not None:
-        report.assignments = assign_variants(
-            records, list(tpls), seed=seed, to_field=to_field, strata=strata, weights=weights
-        )
-        variants = [a.variant for a in report.assignments]
-        if assignments_path is not None:
-            write_assignments(assignments_path, report.assignments, seed=seed, strata=strata, overwrite=True)
-    elif variant_field:
-        variants = [r[variant_field] for r in records]
-    else:
-        variants = [next(iter(tpls))] * len(records)
+    arms = _plan_arms(
+        records,
+        tpls,
+        to_field=to_field,
+        seed=seed,
+        strata=strata,
+        weights=weights,
+        variant_field=variant_field,
+        assignments_path=assignments_path,
+    )
+    if resume and log_path is not None:
+        arms.issues += _arm_changes(records, arms.labels, state.latest_delivered, to_field)
+    errors = [i for i in arms.issues if i.severity == "error"]
+    if errors:
+        raise DataError(_describe(errors), errors)
+    for issue in arms.issues:
+        logger.warning("%s", issue)
+    report.issues += arms.issues
+    report.assignments = arms.assignments
 
     rows: list[_Planned] = []
     row_keys = _row_keys(records)
     large: list[tuple[int, int]] = []  # (row, size) of messages over LARGE_MESSAGE
     large_html: list[tuple[int, int]] = []  # (row, size) of HTML parts over LARGE_HTML
     row_warnings: list[Issue] = []
-    for row, (record, variant) in enumerate(zip(records, variants, strict=True), start=1):
+    for row, (record, variant) in enumerate(zip(records, arms.arms, strict=True), start=1):
+        if variant not in tpls:  # no message for this row in this run: validated, not rendered
+            to = str(record.get(to_field) or "").strip()
+            reason = arms.reasons[row - 1]
+            rows.append(
+                _Planned(row, record, to, normalize_address(to), variant, reason, None, 0, row_key=row_keys[row - 1])
+            )
+            continue
         try:
             rendered = tpls[variant].render(record, to_field=to_field)
             if extra:
@@ -649,6 +674,17 @@ def mail_merge(
                 limit=limit,
                 daily_left=None if daily_limit is None else max(daily_limit - used, 0),
             )
+    try:  # after validation and the log checks, so a refused run leaves no table behind
+        _save(arms.table)
+    except OSError as exc:
+        if log is not None:
+            log.close()
+        issue = Issue(None, "error", f"cannot write {exc.filename or assignments_path}: {exc}", where="assignments")
+        raise DataError(_describe([issue]), [issue]) from exc
+    except BaseException:
+        if log is not None:
+            log.close()
+        raise
 
     now = [p for p in planned if p.reason is None]
     later = [p for p in planned if p.reason in (LIMITED, DAILY)]  # left for a later run
@@ -716,7 +752,6 @@ def mail_merge(
         for planned_row in planned:
             _check_stop(should_stop, report, planned)
             to, envelope = planned_row.to, planned_row.envelope
-            message = _message_of(planned_row)
             variant_label = _label(planned_row, tpls)
             stop: FatalSendError | None = None
             row_fields = {
@@ -732,6 +767,7 @@ def mail_merge(
                     time.sleep(min_interval)
                     _check_stop(should_stop, report, planned)
                 attempted += 1
+                message = _message_of(planned_row)
                 message_id = str(message["Message-ID"])
                 if log is not None:  # on disk before the message goes out, so a crash leaves a trace
                     try:
@@ -1183,14 +1219,14 @@ class _Planned(NamedTuple):
     record: Mapping[str, str]
     to: str
     key: str  # normalized To address
-    variant: str  # template name
+    variant: str | None  # the arm: a template name, or None for no message in this run
     reason: str | None  # skip detail, or None to send
-    message: EmailMessage | None
+    message: EmailMessage | None  # None for a row without a template in this run
     size: int  # bytes as sent
-    envelope: str | None  # envelope sender, when envelope_from is set
-    row_key: str | None
-    cc: list[str]
-    bcc: list[str]
+    envelope: str | None = None  # envelope sender, when envelope_from is set
+    row_key: str | None = None
+    cc: list[str] = []
+    bcc: list[str] = []
 
 
 def _plan(
@@ -1231,6 +1267,8 @@ def _plan(
         logged = already.get(p.key)
         if p.key in skip:
             reason = "excluded"
+        elif p.reason is not None:  # set when the row was planned, as for an arm not sent in this run
+            reason = p.reason
         elif logged:
             whole = not allow_duplicates or None in logged or not set(logged) <= keys_of[p.key]
             if whole and allow_duplicates and p.key not in unmatched:
@@ -1292,6 +1330,31 @@ def _message_of(p: _Planned) -> EmailMessage:
 def _label(p: _Planned, tpls: Mapping[str, Template]) -> str | None:
     """The variant shown in results and the log: the template name when there are several."""
     return p.variant if len(tpls) > 1 else None
+
+
+def _arm_changes(
+    records: Sequence[Mapping[str, str]],
+    labels: Sequence[str | None],
+    logged: Mapping[str, Mapping[str, Any]],
+    to_field: str,
+) -> list[Issue]:
+    """Errors for rows whose arm in this run differs from the variant the send log records for their address."""
+    issues = []
+    for row, (record, label) in enumerate(zip(records, labels, strict=True), start=1):
+        address = normalize_address(record.get(to_field) or "")
+        before = logged.get(address, {}).get("variant")
+        if label is None or before is None or before == label:
+            continue
+        issues.append(
+            Issue(
+                row,
+                "error",
+                f"the send log records variant {before!r} for {address}, and this run assigns {label!r}: the "
+                "assignment changed since that send (rows added or removed, another seed or template order); "
+                "pass the original table as assignments_path (--assignments)",
+            )
+        )
+    return issues
 
 
 def _repeat_issue(planned: Sequence[_Planned], accepted_before: Mapping[str, list[str]]) -> Issue | None:

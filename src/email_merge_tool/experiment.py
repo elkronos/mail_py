@@ -48,7 +48,8 @@ from pathlib import Path
 from typing import Any
 
 from . import _files, _spreadsheet
-from .data import DataError, normalize_address
+from .data import DataError, Issue, normalize_address
+from .templates import Template, template_sha256
 
 __all__ = [
     "ALGORITHM",
@@ -392,6 +393,7 @@ class _Table:
     rows: dict[str, _Row]  # by row key, in table order
     design: dict[str, Any]
     excel_safe: bool = True
+    legacy: bool = False  # read from a table without a block column (version 0.2.0)
 
     def header(self) -> list[str]:
         return [self.key, *(["cluster"] if self.clustered else []), "variant", *self.strata, "seed", "block", "status"]
@@ -698,6 +700,7 @@ def _read_table(path: Path) -> _Table:
     key = "id" if "id" in header else "address"
     strata = [c for c in header if c not in RESERVED_COLUMNS]
     table = _Table(path, key, "cluster" in header, strata, {}, record or {}, bool((record or {}).get("excel_safe")))
+    table.legacy = "block" not in header
     for number, row in enumerate(rows, start=2):
         raw = row[key].strip()
         row_key = normalize_address(raw) if key == "address" else raw
@@ -725,3 +728,394 @@ def _header(path: Path) -> list[str]:
     with path.open(encoding="utf-8-sig", newline="") as handle:
         first = next(csv.reader(handle, strict=True), [])
     return [_spreadsheet.unguard(c) for c in first]
+
+
+def _check_options(
+    template_count: int,
+    *,
+    seed: object,
+    strata: str | Sequence[str] | None,
+    weights: Sequence[Weight] | None,
+    variant_field: str | None,
+    assignments_path: object,
+) -> None:
+    """Refuse experiment options that contradict each other or that the chosen design would ignore.
+
+    Raises:
+        ValueError: naming each parameter and its command-line option.
+    """
+    if seed is not None and variant_field is not None:
+        raise ValueError(
+            "use either seed (--seed) for random assignment or variant_field (--variant-field) for arms "
+            "you assigned yourself, not both"
+        )
+    if template_count > 1 and seed is None and variant_field is None:
+        raise ValueError(
+            "several templates given: pass seed (--seed) for random assignment, or variant_field "
+            "(--variant-field) to name each row's template"
+        )
+    unused = [
+        name
+        for name, given in (
+            ("strata (--strata)", bool(strata)),
+            ("weights (--weights)", weights is not None),
+            ("assignments_path (--assignments)", assignments_path is not None),
+        )
+        if given
+    ]
+    if seed is None and unused:
+        listed = " and ".join(unused) if len(unused) < 3 else ", ".join(unused[:-1]) + " and " + unused[-1]
+        where = ""
+        if variant_field is not None:
+            where = "; with variant_field (--variant-field) the arms come from that column"
+        raise ValueError(f"{listed} only apply to random assignment, which needs seed (--seed){where}")
+    if seed is None:
+        return
+    _seed_text(seed)
+    if template_count < 2:
+        raise ValueError(
+            "seed (--seed) randomizes between several templates, and one was given: add a template, or drop seed"
+        )
+    if weights is not None and not isinstance(weights, (str, bytes)) and len(weights) != template_count:
+        raise ValueError(
+            f"weights (--weights) has {len(weights)} value(s) for {template_count} templates; "
+            "give one per template, in the order of the templates"
+        )
+    _weights(weights, template_count, "template")
+    _check_strata_names(_columns(strata))
+
+
+@dataclass
+class _ArmPlan:
+    """What :func:`_plan_arms` decided for each record, and the table to write."""
+
+    arms: list[str | None]  # per record: a template name, or None for no message this run
+    labels: list[str | None]  # per record: Result.variant
+    reasons: list[str | None]  # per record: why a row with an arm gets no message (its skip detail)
+    ids: list[str | None]  # per record: the id_field value without surrounding spaces
+    assignments: list[Assignment] = field(default_factory=list)
+    issues: list[Issue] = field(default_factory=list)
+    table: _Table | None = None
+
+
+def _plan_arms(
+    records: Sequence[Mapping[str, str]],
+    tpls: Mapping[str, Template],
+    *,
+    to_field: str = "email",
+    seed: int | str | None = None,
+    strata: str | Sequence[str] | None = None,
+    weights: Sequence[Weight] | None = None,
+    variant_field: str | None = None,
+    assignments_path: str | Path | None = None,
+) -> _ArmPlan:
+    """Decide each record's arm for ``mail_merge``: random (``seed``), from a column, or the one template.
+
+    With ``seed`` and an ``assignments_path`` that exists, the table's arms are
+    kept: its settings must match this run's, and units not in it are
+    randomized as a new block and added. The table is not written here (see
+    :func:`_save`). Problems are returned as issues: errors stop the run.
+    """
+    count = len(records)
+    plan = _ArmPlan([None] * count, [None] * count, [None] * count, [None] * count)
+    if seed is not None:
+        _random_arms(
+            plan,
+            records,
+            tpls,
+            to_field=to_field,
+            seed=seed,
+            strata=strata,
+            weights=weights,
+            assignments_path=assignments_path,
+        )
+    elif variant_field is not None:
+        for row, record in enumerate(records, start=1):
+            arm = record[variant_field]
+            if arm not in tpls:
+                plan.issues.append(Issue(row, "error", f"{variant_field}={arm!r} is not one of {sorted(tpls)}"))
+                continue
+            plan.arms[row - 1] = plan.labels[row - 1] = arm
+            plan.assignments.append(Assignment(normalize_address(_cell(record, to_field)), arm, ()))
+    else:
+        only = next(iter(tpls))
+        plan.arms = [only] * count
+        if len(tpls) > 1:  # pragma: no cover - mail_merge refuses several templates without seed or variant_field
+            plan.labels = [only] * count
+    return plan
+
+
+def _design(
+    tpls: Mapping[str, Template],
+    *,
+    seed_text: str,
+    arms: Sequence[str],
+    weights: Sequence[Fraction],
+    strata: Sequence[str],
+    to_field: str,
+) -> dict[str, Any]:
+    """The design record of a new table, without its blocks."""
+    return {
+        "format": 1,
+        "algorithm": ALGORITHM,
+        "seed": seed_text,
+        "seed_sha256": hashlib.sha256(seed_text.encode("utf-8")).hexdigest(),
+        "arms": list(arms),
+        "weights": [str(w) for w in weights],
+        "strata": list(strata),
+        "to_field": to_field,
+        "unit": "address",
+        "id_field": None,
+        "cluster_field": None,
+        "exclude_before_assignment": False,
+        "excel_safe": True,
+        "templates": {name: template_sha256(tpl) for name, tpl in tpls.items()},
+        "blocks": [],
+    }
+
+
+def _ratio(weights: Sequence[object]) -> tuple[Fraction, ...] | None:
+    """Weights as shares of their total, or None when they cannot be read."""
+    try:
+        values = [_weight(w) for w in weights]
+    except (TypeError, ValueError, ZeroDivisionError, OverflowError):
+        return None
+    total = sum(values, Fraction(0))
+    return tuple(v / total for v in values) if total > 0 else None
+
+
+def _table_problems(
+    table: _Table, design: Mapping[str, Any], tpls: Mapping[str, Template]
+) -> tuple[list[Issue], list[Issue]]:
+    """Errors for each setting in which an existing table differs from this run, and warnings."""
+    path = table.path
+    errors: list[str] = []
+    warnings: list[str] = []
+    advice = "use the same settings, or a new assignments file for a new experiment"
+
+    def differs(what: str, old: object, new: object) -> None:
+        errors.append(f"{path} was made with {what} {old!r} and this run has {new!r}; {advice}")
+
+    record = table.design
+    if table.key != design["unit"]:
+        if table.key == "id":
+            errors.append(f"{path} is keyed by id: pass id_field (--id-field) with the column it was made with")
+        else:
+            errors.append(f"{path} is keyed by address, and this run gives id_field (--id-field); {advice}")
+    if record:
+        if record.get("seed") != design["seed"]:
+            differs("seed", record.get("seed"), design["seed"])
+        if record.get("arms") != design["arms"]:
+            differs("arms", record.get("arms"), design["arms"])
+        old_weights = record.get("weights")
+        if isinstance(old_weights, list) and _ratio(old_weights) != _ratio(design["weights"]):
+            differs("weights", ":".join(str(w) for w in old_weights), ":".join(design["weights"]))
+        if record.get("strata") != design["strata"]:
+            differs("strata", record.get("strata"), design["strata"])
+        if record.get("cluster_field") != design["cluster_field"]:
+            differs("cluster_field", record.get("cluster_field"), design["cluster_field"])
+        recorded = record.get("templates")
+        if isinstance(recorded, Mapping):
+            changed = [n for n in tpls if n in recorded and recorded[n] != design["templates"].get(n)]
+            if changed:
+                warnings.append(
+                    f"template(s) {changed} differ from the ones {design_path(path)} records for those arms; "
+                    "if the change matters to the outcome, start a new assignments file"
+                )
+    else:
+        seeds = sorted({row.seed for row in table.rows.values()})
+        if seeds and seeds != [design["seed"]]:
+            differs("seed", seeds[0], design["seed"])
+        if table.strata != design["strata"]:
+            differs("strata", table.strata, design["strata"])
+        others = sorted({row.variant for row in table.rows.values()} - set(design["arms"]))
+        if others:
+            errors.append(f"{path} has arms {others} that are not among this run's arms {design['arms']}; {advice}")
+        if table.clustered != bool(design["cluster_field"]):
+            differs("clusters" if table.clustered else "no clusters", "", design["cluster_field"])
+        warnings.append(
+            f"{path} has no design record (version 0.2.0 wrote none), so its weights could not be checked; "
+            "its arms are kept, and the record is written now"
+        )
+    return (
+        [Issue(None, "error", text, where="assignments") for text in errors],
+        [Issue(None, "warning", text, where="assignments") for text in warnings],
+    )
+
+
+def _random_arms(
+    plan: _ArmPlan,
+    records: Sequence[Mapping[str, str]],
+    tpls: Mapping[str, Template],
+    *,
+    to_field: str,
+    seed: int | str,
+    strata: str | Sequence[str] | None,
+    weights: Sequence[Weight] | None,
+    assignments_path: str | Path | None,
+) -> None:
+    seed_text = _seed_text(seed)
+    arms = list(tpls)
+    fractions = _weights(weights, len(arms), "template")
+    strata_cols = _columns(strata)
+    _check_strata_names(strata_cols)
+    units = _units(records, to_field=to_field, strata=strata_cols)
+    if units.problems:
+        plan.issues += [Issue(row, "error", text, where="assignment") for row, text in units.problems]
+        return
+    design = _design(tpls, seed_text=seed_text, arms=arms, weights=fractions, strata=strata_cols, to_field=to_field)
+    path = Path(assignments_path) if assignments_path is not None else None
+    existing: _Table | None = None
+    if path is not None:
+        if not path.exists() and design_path(path).exists():
+            text = (
+                f"{design_path(path)} exists and {path} does not; restore the table, or remove the record "
+                "to start a new experiment"
+            )
+            plan.issues.append(Issue(None, "error", text, where="assignments"))
+            return
+        if path.exists():
+            try:
+                existing = _read_table(path)
+            except DataError as exc:
+                plan.issues.append(Issue(None, "error", str(exc), where="assignments"))
+                return
+            errors, warnings = _table_problems(existing, design, tpls)
+            plan.issues += errors + warnings
+            if errors:
+                return
+    frozen = existing.rows if existing is not None else {}
+    kept: dict[int, _Row] = {}
+    fresh: list[int] = []
+    for index, key in enumerate(units.key):
+        row = frozen.get(key)
+        if row is not None:
+            kept[index] = row
+        else:
+            fresh.append(index)
+    block = max((row.block for row in frozen.values()), default=0) + 1
+    drawn: dict[int, Assignment] = {}
+    if fresh:
+        chosen = assign_variants(
+            [records[i] for i in fresh],
+            arms,
+            seed=seed_text,
+            to_field=to_field,
+            strata=strata_cols,
+            weights=fractions,
+            block=block,
+        )
+        drawn = dict(zip(fresh, chosen, strict=True))
+        plan.issues += _block_warnings(units, fresh, strata_cols, arms, fractions)
+        if existing is not None:
+            new_units = len({units.unit[i] for i in fresh})
+            plan.issues.append(
+                Issue(
+                    None,
+                    "warning",
+                    f"{new_units} new unit(s) not in {path} were randomized as block {block}; "
+                    "include block in the analysis",
+                    where="assignments",
+                )
+            )
+    for index in range(len(records)):
+        row = kept.get(index)
+        if row is not None:
+            assignment = Assignment(units.address[index], row.variant, row.stratum, None, row.cluster, row.block)
+        elif index in drawn:
+            assignment = drawn[index]
+        else:  # pragma: no cover - every record is kept or drawn
+            continue
+        plan.assignments.append(assignment)
+        plan.arms[index] = plan.labels[index] = assignment.variant
+    if path is None:
+        return
+    earlier: object = []
+    legacy: set[int] = set()  # blocks of a table without a design record
+    if existing is None:
+        table = _Table(path, "address", False, strata_cols, {}, design)
+    else:
+        table = existing
+        if table.design:
+            earlier = table.design.get("blocks")
+        else:
+            legacy = {row.block for row in table.rows.values()}
+            table.design = design
+            table.excel_safe = True
+    for index, assignment in drawn.items():
+        key = units.key[index]
+        if key not in table.rows:
+            table.rows[key] = _Row(
+                key, assignment.variant, assignment.stratum, seed_text, assignment.cluster, assignment.block
+            )
+    table.design["blocks"] = _blocks(table, earlier if isinstance(earlier, list) else [])
+    for entry in table.design["blocks"]:
+        if entry["block"] in legacy:
+            entry.update(
+                algorithm="v1 (0.2.0)" if table.legacy else "unknown (no design record)",
+                created=None,
+                tool_version=None,
+                python=None,
+            )
+    plan.table = table
+
+
+def _integer_ratio(weights: Sequence[Fraction]) -> list[int]:
+    """The weights as the smallest whole numbers in the same ratio: 1/2, 1/4 gives 2, 1."""
+    scale = math.lcm(*(w.denominator for w in weights))
+    whole = [int(w * scale) for w in weights]
+    divisor = math.gcd(*whole)
+    return [w // divisor for w in whole]
+
+
+def _block_warnings(
+    units: _Units,
+    indices: Sequence[int],
+    strata: Sequence[str],
+    arms: Sequence[str],
+    weights: Sequence[Fraction],
+) -> list[Issue]:
+    """Warnings about the strata of the units being randomized: too small for the arms, or spelled two ways."""
+    if not strata:
+        return []
+    issues: list[Issue] = []
+    by_stratum: dict[tuple[str, ...], set[str]] = {}
+    for i in indices:
+        by_stratum.setdefault(units.stratum[i], set()).add(units.unit[i])
+    ratio = _integer_ratio(weights)
+    need = len(arms)
+    reason = f"{need} arms need"
+    if need < sum(ratio) <= 100:
+        need = sum(ratio)
+        reason = f"{need} the weights {':'.join(str(r) for r in ratio)} need"
+    small = [s for s, members in by_stratum.items() if len(members) < need]
+    if small:
+        kind = "clusters" if any(c is not None for c in units.cluster) else "units"
+        issues.append(
+            Issue(
+                None,
+                "warning",
+                f"{len(small)} of {len(by_stratum)} strata have fewer {kind} than the {reason}, so some arms "
+                "get nobody there; stratify on fewer columns",
+                where="assignment",
+            )
+        )
+    for position, column in enumerate(strata):
+        spellings: dict[str, set[str]] = {}
+        for stratum in by_stratum:
+            value = stratum[position]
+            spellings.setdefault(" ".join(value.split()).casefold(), set()).add(value)
+        clashes = [sorted(values) for values in spellings.values() if len(values) > 1]
+        if clashes:
+            shown = ", ".join(repr(v) for v in clashes[0][:4])
+            more = f", and {len(clashes) - 1} more such group(s)" if len(clashes) > 1 else ""
+            issues.append(
+                Issue(
+                    None,
+                    "warning",
+                    f"strata column {column!r} has values that differ only in case or spaces ({shown}){more}, "
+                    "and each is its own stratum",
+                    where="assignment",
+                )
+            )
+    return issues

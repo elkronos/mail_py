@@ -114,7 +114,7 @@ def build_parser() -> argparse.ArgumentParser:
     g = p.add_argument_group("experiment")
     g.add_argument("--seed", help="random seed for assigning templates (required with several templates)")
     g.add_argument("--strata", action="append", metavar="COLUMN", help="stratify assignment on this column")
-    g.add_argument("--weights", metavar="W1,W2,...", help="allocation ratio, e.g. 2,1")
+    g.add_argument("--weights", metavar="W1,W2,...", help="allocation ratio between templates, e.g. 2,1 or 1/3,2/3")
     g.add_argument("--variant-field", metavar="COLUMN", help="column naming each row's template instead of --seed")
     g.add_argument("--assignments", metavar="FILE", help="write the assignment table to this CSV")
 
@@ -236,7 +236,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             raise TemplateError("give --html once for each --template (same order)")
         htmls = args.html or [None] * len(args.template)
         templates = [load_template(t, html_path=h) for t, h in zip(args.template, htmls, strict=True)]
-        weights = [float(w) for w in args.weights.split(",")] if args.weights else None
+        weights = [w.strip() for w in args.weights.split(",")] if args.weights else None
         common = dict(
             sender=args.sender,
             envelope_from=args.envelope_from,
@@ -264,6 +264,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         # Always validate with a dry run first; it is also what --send confirms.
         preview = mail_merge(templates, args.data, dry_run=True, output_dir=args.output_dir, **common)
         _show_preview(preview, args.preview)
+        for line in _assignment_lines(preview, [t.name for t in templates], args.strata or [], args.variant_field):
+            print(line)
         if args.log:
             _show_log(Path(args.log))
         if not args.send:
@@ -449,11 +451,31 @@ def _show_preview(report: MergeReport, count: int) -> None:
         html = message.get_body(("html",))
         if html is not None:
             print(f"(HTML part: {len(html.get_content().encode('utf-8')) / 1000:.1f} KB)")
-    if report.assignments:
-        counts: dict[str, int] = {}
-        for a in report.assignments:
-            counts[a.variant] = counts.get(a.variant, 0) + 1
-        print("Assignment: " + ", ".join(f"{k}={v}" for k, v in sorted(counts.items())))
+
+
+def _assignment_lines(
+    report: MergeReport, arms: Sequence[str], strata: Sequence[str], variant_field: str | None
+) -> list[str]:
+    """``Assignment: a=12, b=12`` with every arm, and one line per stratum when the assignment was stratified."""
+    if not report.assignments:
+        return []
+    counts: dict[str, int] = {}
+    for a in report.assignments:
+        counts[a.variant] = counts.get(a.variant, 0) + 1
+    names = sorted(set(arms) | set(counts))
+    source = f" (from --variant-field {variant_field})" if variant_field else ""
+    lines = ["Assignment: " + ", ".join(f"{n}={counts.get(n, 0)}" for n in names) + source]
+    by_stratum: dict[tuple[str, ...], dict[str, int]] = {}
+    for stratum, arm, n in report.balance():
+        by_stratum.setdefault(stratum, {})[arm] = n
+    if any(by_stratum):
+        for stratum in sorted(by_stratum)[:20]:
+            named = len(strata) == len(stratum)
+            label = ", ".join(f"{c}={v}" for c, v in zip(strata, stratum, strict=True)) if named else ", ".join(stratum)
+            lines.append(f"  {label}: " + ", ".join(f"{n}={by_stratum[stratum].get(n, 0)}" for n in names))
+        if len(by_stratum) > 20:
+            lines.append(f"  ... and {len(by_stratum) - 20} more strata; see --assignments")
+    return lines
 
 
 if __name__ == "__main__":  # pragma: no cover

@@ -12,8 +12,10 @@ from email_merge_tool import (
     SMTPConfig,
     SMTPTransport,
     Template,
+    assign_variants,
     design_path,
     mail_merge,
+    write_assignments,
 )
 
 TPL = Template(subject="Hello {first_name}", text="Dear {first_name},\nWelcome.\n")
@@ -99,6 +101,10 @@ def test_an_assignment_table_link_is_replaced_not_followed(people, tmp_path):
     link(table, victim)
     a = Template(subject="a", text="a", name="a")
     b = Template(subject="b", text="b", name="b")
-    mail_merge([a, b], people, sender=SENDER, seed=1, assignments_path=table)
+    # An existing table is reused, so a file at the path that is not a table stops the run.
+    with pytest.raises(DataError, match="an assignment table needs a 'variant' column"):
+        mail_merge([a, b], people, sender=SENDER, seed=1, assignments_path=table)
+    assert table.is_symlink() and victim.read_text(encoding="utf-8") == "keep me\n"
+    write_assignments(table, assign_variants(people, ["a", "b"], seed=1), seed=1, overwrite=True)
     assert not table.is_symlink() and table.read_text(encoding="utf-8").startswith("address,variant")
     assert victim.read_text(encoding="utf-8") == "keep me\n"

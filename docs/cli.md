@@ -30,9 +30,9 @@ Without `--send`, the command validates everything, prints the first message
 | `--max-size MB` | Largest message allowed, measured as sent, in MB of 1,000,000 bytes (default 25; `0` for no limit). A larger message fails validation, naming its attachments. |
 | `--seed SEED` | Randomly assign templates, reproducibly. |
 | `--strata COLUMN` | Stratify the assignment on this column. Repeatable. |
-| `--weights 2,1` | Allocation ratio between templates (default equal). |
+| `--weights 2,1` | Allocation ratio between templates, in their order (default equal). Numbers or fractions, such as `2,1` or `1/3,2/3`; only the ratio matters. |
 | `--variant-field COLUMN` | Use a column naming each row's template, instead of `--seed`. |
-| `--assignments FILE` | Write the assignment table (CSV). A new file is readable by you only; a symbolic link at FILE is replaced, not followed. |
+| `--assignments FILE` | The assignment table (CSV), with its design record in `FILE.json`. If FILE exists, its arms are kept: its settings must match this run's, and people not in it are randomized as a new block and added. It is written after validation, on dry runs too. A new file is readable by you only; a symbolic link at FILE is replaced, not followed. |
 | `--send` | Send for real. Requires `--log FILE` or `--no-log`. |
 | `-y, --yes` | Skip the confirmation prompt. |
 | `--service NAME` | `gmail`, `outlook` or `office365`. |
