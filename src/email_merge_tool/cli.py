@@ -13,7 +13,7 @@ from pathlib import Path
 from . import __version__
 from .data import DataError
 from .merge import MergeReport, Result, mail_merge
-from .sendlog import bounced_addresses, sent_addresses
+from .sendlog import _scan
 from .templates import TemplateError, load_template
 from .transport import PRESETS, FatalSendError, SMTPConfig, SMTPTransport
 
@@ -314,9 +314,9 @@ def _show_log(path: Path) -> None:
     if not resolved.exists():
         print(f"Send log: {resolved} (new file)")
     else:
-        bounced = len(bounced_addresses(resolved))
-        also = f", {bounced} as bounced" if bounced else ""
-        print(f"Send log: {resolved} ({len(sent_addresses(resolved))} address(es) recorded as sent or uncertain{also})")
+        state = _scan(resolved)
+        also = f", {len(state.bounced)} as bounced" if state.bounced else ""
+        print(f"Send log: {resolved} ({len(state.delivered)} address(es) recorded as sent or uncertain{also})")
 
 
 def _show_preview(report: MergeReport, count: int) -> None:

@@ -18,10 +18,14 @@ a message and the log line reaching disk.
 
 from __future__ import annotations
 
+import codecs
 import json
+import logging
 import os
+import re
 import sys
 from collections.abc import Iterator
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from email import policy
 from email.utils import getaddresses
@@ -34,6 +38,8 @@ from .transport import _bounced
 
 __all__ = ["SendLog", "read_log", "sent_addresses", "bounced_addresses"]
 
+logger = logging.getLogger(__name__)
+
 _WINDOWS_LOCK_OFFSET = 2**31 - 2
 
 
@@ -42,7 +48,8 @@ class SendLog:
 
     A new log is created readable by its owner only (mode 0o600 on POSIX), in
     a new directory with mode 0o700, and a log path that is a symbolic link
-    is refused with OSError.
+    is refused with OSError. Opening the log writes nothing; :meth:`lock`
+    repairs a last line that a crash cut short.
     """
 
     def __init__(self, path: str | Path) -> None:
@@ -50,20 +57,20 @@ class SendLog:
         make_private_dir(self.path.parent)
         self._handle = os.fdopen(open_private(self.path, os.O_WRONLY | os.O_APPEND), "a", encoding="utf-8")
         self._windows_lock = False
-        if self.path.stat().st_size:
-            with self.path.open("rb") as existing:
-                existing.seek(-1, os.SEEK_END)
-                torn = existing.read(1) != b"\n"
-            if torn:  # a crash cut the last record short; keep the next one on its own line
-                self._handle.write("\n")
-                self._handle.flush()
-                os.fsync(self._handle.fileno())
 
     def lock(self) -> None:
-        """Lock the log file against other runs until it is closed.
+        """Lock the log file against other runs until it is closed, then repair a torn last line.
+
+        A last line that a crash cut short is removed. When it names a
+        recipient, an ``uncertain`` record for that address takes its place,
+        since the message may have gone out. A torn line that names nobody is
+        removed only when the log shows it was written by a version that
+        records each message before sending it.
 
         Raises:
-            DataError: another run holds the lock.
+            DataError: another run holds the lock, or the torn last line may
+                be the only record of a sent message (a log written by an
+                earlier version); the file is then left unchanged.
         """
         fd = self._handle.fileno()
         try:
@@ -84,7 +91,42 @@ class SendLog:
 
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:
-            raise DataError(f"send log {self.path} is in use by another run; wait for it to finish") from None
+            raise DataError(
+                f"send log {self.path} is in use by another run{_holder(self.path)}; wait for it to finish"
+            ) from None
+        self._repair_tail()
+
+    def _repair_tail(self) -> None:
+        """Remove a last line without its newline (see :meth:`lock`), keeping the address it names."""
+        self._handle.flush()
+        data = self.path.read_bytes()
+        if not data or data.endswith(b"\n"):
+            return
+        start = data.rfind(b"\n") + 1
+        fragment = data[start:]
+        number = data.count(b"\n") + 1
+        try:
+            _parse(fragment, first=start == 0)
+        except ValueError:
+            pass
+        else:  # a whole line that lost only its newline
+            self._handle.write("\n")
+            self._handle.flush()
+            os.fsync(self._handle.fileno())
+            return
+        text = _decode(fragment, first=start == 0)
+        found = _salvage(text)
+        if found is None and not _written_with_sending_records(data[:start]):
+            raise DataError(_damaged(self.path, number, "cut short", text))
+        os.ftruncate(self._handle.fileno(), start)
+        os.fsync(self._handle.fileno())
+        if isinstance(found, dict):
+            logger.warning(
+                "removed an incomplete last line from %s; it names %s, now logged as uncertain", self.path, found["to"]
+            )
+            self.write(**{k: v for k, v in found.items() if k != "timestamp"})
+        else:
+            logger.warning("removed an incomplete last line from %s: %r", self.path, text[:80])
 
     def write(self, **fields: Any) -> None:
         record = {"timestamp": datetime.now(timezone.utc).isoformat(timespec="seconds"), **fields}
@@ -112,19 +154,26 @@ class SendLog:
         self.close()
 
 
-def read_log(path: str | Path) -> Iterator[dict[str, Any]]:
-    """Yield the records in a send log. A truncated final line is ignored."""
-    path = Path(path)
-    if not path.exists():
-        return
-    with path.open(encoding="utf-8") as handle:
-        for line in handle:
-            try:
-                record = json.loads(line)
-            except json.JSONDecodeError:
-                continue  # a line cut short by a crash
-            if isinstance(record, dict):
-                yield record
+def read_log(path: str | Path, *, all_records: bool = False) -> Iterator[dict[str, Any]]:
+    """Yield the message records in a send log, one per recipient and attempt.
+
+    Lines that are not JSON objects are skipped. A last line that a crash cut
+    short is skipped too, or, when it names a recipient, read as an
+    ``uncertain`` record for that address (the message may have gone out).
+
+    Args:
+        path: The log file; a missing file has no records.
+        all_records: Also yield the records that are not about one message:
+            ``run`` (a run's settings), ``sending`` (written before each
+            message goes out) and ``run_end``.
+
+    Raises:
+        DataError: a damaged line that may record a sent message but names
+            no address that can be read.
+    """
+    for _, record, _ in _lines(Path(path)):
+        if record is not None and (all_records or record.get("type", "message") == "message"):
+            yield record
 
 
 #: Log statuses that mean the recipient may already have the message.
@@ -137,8 +186,12 @@ BOUNCED_STATUSES = frozenset({"bounced"})
 
 
 def sent_addresses(path: str | Path) -> set[str]:
-    """Normalized addresses with a ``"sent"`` or ``"uncertain"`` record in the log."""
-    return _addresses(path, DELIVERED_STATUSES)
+    """Normalized addresses with a ``"sent"`` or ``"uncertain"`` record in the log.
+
+    An address whose ``sending`` record has no outcome after it (the run
+    stopped while sending it) counts too, as ``uncertain``.
+    """
+    return set(_scan(path).delivered)
 
 
 def bounced_addresses(path: str | Path) -> set[str]:
@@ -148,20 +201,7 @@ def bounced_addresses(path: str | Path) -> set[str]:
     earlier version logged as ``"bounced"`` and that is no longer a bounce
     (such as Microsoft's ``5.1.90`` daily limit) counts as ``"failed"``.
     """
-    return _bounces(path)[0]
-
-
-def _bounces(path: str | Path) -> tuple[set[str], int]:
-    """The addresses :func:`bounced_addresses` returns, and how many ``bounced`` records no longer count."""
-    found: set[str] = set()
-    stale = 0
-    for record in read_log(path):
-        if record.get("status") in BOUNCED_STATUSES and record.get("to"):
-            if _still_bounced(record):
-                found |= _logged_keys(str(record["to"]))
-            else:
-                stale += 1
-    return found, stale
+    return _scan(path).bounced
 
 
 def _still_bounced(record: dict[str, Any]) -> bool:
@@ -169,14 +209,6 @@ def _still_bounced(record: dict[str, Any]) -> bool:
     code = record.get("smtp_code")
     text = f"{record.get('enhanced_status') or ''} {record.get('detail') or ''}".strip()
     return _bounced(code if isinstance(code, int) else None, text)
-
-
-def _addresses(path: str | Path, statuses: frozenset[str]) -> set[str]:
-    found: set[str] = set()
-    for record in read_log(path):
-        if record.get("status") in statuses and record.get("to"):
-            found |= _logged_keys(str(record["to"]))
-    return found
 
 
 def _logged_keys(value: str) -> set[str]:
@@ -191,3 +223,245 @@ def _logged_keys(value: str) -> set[str]:
     except Exception:  # noqa: BLE001 - the stdlib parser raises several types on odd input
         delivered = set()
     return delivered | {normalize_address(value)}
+
+
+#: The detail of an ``uncertain`` record made from a line a crash cut short.
+RECOVERED = "recovered from a line cut short by a crash; the message may have been sent"
+
+# Record kinds that name no recipient (run, run_end), or that are written
+# before a message goes out (sending): a damaged one is dropped.
+_NO_OUTCOME = re.compile(r'"type":\s*"(sending|run|run_end)"')
+_TO = re.compile(r'"to":\s*"((?:[^"\\]|\\.)*)"')
+_TIMESTAMP = re.compile(r'"timestamp":\s*"((?:[^"\\]|\\.)*)"')
+_DROP = "drop"
+
+
+def _decode(raw: bytes, *, first: bool = False, errors: str = "replace") -> str:
+    if first and raw.startswith(codecs.BOM_UTF8):  # written by an editor that adds one
+        raw = raw[len(codecs.BOM_UTF8) :]
+    return raw.decode("utf-8", errors)
+
+
+def _parse(raw: bytes, *, first: bool = False) -> Any:
+    """The JSON value on one line.
+
+    Raises:
+        ValueError: the line is not UTF-8 (UnicodeDecodeError) or not JSON (JSONDecodeError).
+    """
+    return json.loads(_decode(raw, first=first, errors="strict"))
+
+
+def _salvage(text: str) -> dict[str, Any] | str | None:
+    """What a damaged line still says.
+
+    :data:`_DROP` for a piece of a ``sending``, ``run`` or ``run_end`` record,
+    an ``uncertain`` record for the address of any other record whose ``to``
+    can be read (its message may have been sent), or None.
+    """
+    if _NO_OUTCOME.search(text):
+        return _DROP
+    match = _TO.search(text)
+    if match is None:
+        return None
+    try:
+        to = json.loads(f'"{match.group(1)}"')
+    except ValueError:
+        return None
+    if not isinstance(to, str) or not to.strip():
+        return None
+    record: dict[str, Any] = {"to": to, "status": "uncertain", "detail": RECOVERED}
+    stamp = _TIMESTAMP.search(text)
+    if stamp is not None:
+        record = {"timestamp": stamp.group(1), **record}
+    return record
+
+
+def _glued(text: str) -> tuple[str, dict[str, Any]] | None:
+    """A record written onto a line a crash cut short (version 0.2.0), and the piece before it."""
+    decoder = json.JSONDecoder()
+    position = text.find('{"', 1)
+    while position != -1:
+        try:
+            value, end = decoder.raw_decode(text, position)
+        except ValueError:
+            pass
+        else:
+            if isinstance(value, dict) and not text[end:].strip():
+                return text[:position], value
+        position = text.find('{"', position + 1)
+    return None
+
+
+def _damaged(path: Path, number: int, reason: str, text: str) -> str:
+    return (
+        f"{path} line {number} is damaged ({reason}): {text[:80]!r}. It may record a message that was sent; "
+        "check who was sent the message around that line (the records before and after it) and add them to "
+        "an exclusion list before you remove the line"
+    )
+
+
+def _written_with_sending_records(data: bytes) -> bool:
+    """Whether the last complete record in ``data`` shows a log that writes ``sending`` records.
+
+    Such a log records every message before it goes out, so a torn line in
+    it that names nobody holds nothing resume needs.
+    """
+    for raw in reversed(data.split(b"\n")):
+        if not raw.strip():
+            continue
+        try:
+            record = _parse(raw)
+        except ValueError:
+            return False
+        return isinstance(record, dict) and (record.get("type") in ("sending", "run") or "run_id" in record)
+    return False
+
+
+def _lines(path: Path) -> Iterator[tuple[int, dict[str, Any] | None, bool]]:
+    """Each line of a log as (line number, record, damaged).
+
+    Blank lines are skipped, and a UTF-8 byte order mark on the first line
+    is ignored. The record is None for a line that is JSON but not an
+    object. A damaged line (not UTF-8, or not JSON) gives what
+    :func:`_salvage` finds in it: an ``uncertain`` record for the address it
+    names, with damaged True; a piece of a ``sending`` or run record is left
+    out. A record written onto a torn line (version 0.2.0) is read on its
+    own, and the piece before it is treated as a damaged line.
+
+    Raises:
+        DataError: a damaged line that names no address and may be the only
+            record of a sent message.
+    """
+    try:
+        data = path.read_bytes()
+    except FileNotFoundError:
+        return
+    lines = data.split(b"\n")
+    torn = not data.endswith(b"\n")
+    for index, raw in enumerate(lines):
+        number, first = index + 1, index == 0
+        if not _decode(raw, first=first).strip():
+            continue
+        try:
+            value = _parse(raw, first=first)
+        except ValueError as exc:
+            reason = "not UTF-8" if isinstance(exc, UnicodeDecodeError) else "not a complete JSON record"
+        else:
+            yield number, value if isinstance(value, dict) else None, False
+            continue
+        text = _decode(raw, first=first)
+        last = torn and index == len(lines) - 1
+        glued = None if last else _glued(text)
+        piece, after = glued if glued is not None else (text, None)
+        found = _salvage(piece)
+        if isinstance(found, dict):
+            yield number, found, True
+        elif found is None:
+            if not last:
+                raise DataError(_damaged(path, number, reason, text))
+            if not _written_with_sending_records(b"\n".join(lines[:index])):
+                raise DataError(_damaged(path, number, "cut short", text))
+        if after is not None:
+            yield number, after, False
+
+
+@dataclass
+class _LogState:
+    """What a send log records, from one pass over it (:func:`_scan`)."""
+
+    #: Normalized address -> the row keys of its ``sent``/``uncertain``
+    #: records (None for a record without ``row_key``), orphans included.
+    delivered: dict[str, set[str | None]] = field(default_factory=dict)
+    #: Addresses with a ``bounced`` record that is a bounce by the current rule.
+    bounced: set[str] = field(default_factory=set)
+    #: ``bounced`` records that are no longer bounces (they count as ``failed``).
+    stale_bounces: int = 0
+    #: ``sending`` records without a later outcome of the same ``message_id``.
+    orphans: dict[str, dict[str, Any]] = field(default_factory=dict)
+    #: The last ``run`` header, and whether its ``run_end`` followed.
+    last_run: dict[str, Any] | None = None
+    last_run_ended: bool = False
+    #: (timestamp, recipients) of each ``sent``/``uncertain``/orphan record with a readable timestamp.
+    recent: list[tuple[datetime, int]] = field(default_factory=list)
+    #: Lines that are JSON but not objects.
+    ignored: int = 0
+    #: (line number, address) of damaged lines read as ``uncertain``.
+    damaged: list[tuple[int, str]] = field(default_factory=list)
+
+
+def _scan(path: str | Path) -> _LogState:
+    """Read a send log once and collect what resume, limits and reports need.
+
+    Raises:
+        DataError: see :func:`_lines`.
+    """
+    state = _LogState()
+    for number, record, damaged in _lines(Path(path)):
+        if record is None:
+            state.ignored += 1
+            continue
+        kind = record.get("type", "message")
+        if kind == "run":
+            state.last_run, state.last_run_ended = record, False
+        elif kind == "run_end":
+            if state.last_run is not None and record.get("run_id") == state.last_run.get("run_id"):
+                state.last_run_ended = True
+        elif kind == "sending":
+            state.orphans[str(record.get("message_id") or f"line {number}")] = record
+        elif kind == "message":
+            state.orphans.pop(str(record.get("message_id")), None)
+            if damaged:
+                state.damaged.append((number, str(record["to"])))
+            _count(state, record)
+    for record in state.orphans.values():
+        _count(state, dict(record, status="uncertain"))
+    return state
+
+
+def _count(state: _LogState, record: dict[str, Any]) -> None:
+    to = record.get("to")
+    if not to:
+        return
+    status = record.get("status")
+    if status in DELIVERED_STATUSES:
+        for key in _logged_keys(str(to)):
+            state.delivered.setdefault(key, set()).add(record.get("row_key"))
+        when = _timestamp(record.get("timestamp"))
+        if when is not None:
+            state.recent.append((when, _recipients(record)))
+    elif status in BOUNCED_STATUSES:
+        if _still_bounced(record):
+            state.bounced |= _logged_keys(str(to))
+        else:
+            state.stale_bounces += 1
+
+
+def _timestamp(value: object) -> datetime | None:
+    if not isinstance(value, str):
+        return None
+    try:
+        when = datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    return when if when.tzinfo is not None else when.replace(tzinfo=timezone.utc)
+
+
+def _recipients(record: dict[str, Any]) -> int:
+    """How many people a record's message went to: its To, Cc and Bcc addresses (1 for records without them)."""
+    addresses = {normalize_address(str(record["to"]))}
+    for name in ("cc", "bcc"):
+        value = record.get(name)
+        if isinstance(value, list):
+            addresses |= {normalize_address(str(a)) for a in value if a}
+    return len(addresses)
+
+
+def _holder(path: Path) -> str:
+    """`` (started TIME, process PID)`` for the run that holds a log, from its run header, or ``""``."""
+    try:
+        run = _scan(path)
+    except (OSError, DataError):
+        return ""
+    if run.last_run is None or run.last_run_ended:
+        return ""
+    return f" (started {run.last_run.get('timestamp', '?')}, process {run.last_run.get('pid', '?')})"

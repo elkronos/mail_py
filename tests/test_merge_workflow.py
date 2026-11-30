@@ -525,12 +525,13 @@ def test_two_runs_cannot_share_a_log(people, fake_smtp, tmp_path):
     assert mail_merge(TPL, people, sender=SENDER, dry_run=False, transport=gmail(), log_path=log).sent == 4
 
 
-def test_torn_last_log_line_does_not_swallow_the_next_record(people, fake_smtp, tmp_path):
+def test_a_torn_last_line_naming_nobody_in_an_old_log_stops_the_run(people, fake_smtp, tmp_path):
     log = tmp_path / "log.jsonl"
     log.write_text('{"to": "bo@example.org", "status": "sent"}\n{"to": "cy@exa', encoding="utf-8")  # crash mid-line
-    mail_merge(TPL, people, sender=SENDER, dry_run=False, transport=gmail(), log_path=log, resume=True, limit=1)
-    # ann is the first record written after the torn line; it must stay readable.
-    assert sent_addresses(log) == {"ann@example.org", "bo@example.org"}
+    before = log.read_bytes()
+    with pytest.raises(DataError, match="line 2 is damaged .*may record a message that was sent"):
+        mail_merge(TPL, people, sender=SENDER, dry_run=False, transport=gmail(), log_path=log, resume=True)
+    assert log.read_bytes() == before and fake_smtp.instances == []
 
 
 def test_dry_run_does_not_create_the_log(people, tmp_path):

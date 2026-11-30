@@ -26,7 +26,7 @@ from .data import (
 )
 from .experiment import Assignment, assign_variants, write_assignments
 from .message import _unsubscribe_uris, attachment_name, build_message, stamp_date, wire_bytes
-from .sendlog import SendLog, _bounces, bounced_addresses, sent_addresses
+from .sendlog import SendLog, _LogState, _scan
 from .templates import (
     ADDRESS_HEADERS,
     Template,
@@ -367,17 +367,12 @@ def mail_merge(
     already: set[str] = set()
     bounced: set[str] = set()  # resume skips these too, unless retry_bounced
     if log_path is not None:
-        already, log_issue = _check_send_log(Path(log_path), resume, keys)
-        if log_issue is not None:
-            issues.insert(0, log_issue)
+        state, log_issues = _check_send_log(Path(log_path), resume, retry_bounced, keys)
+        issues[:0] = [i for i in log_issues if i.severity == "error"]
+        issues += [i for i in log_issues if i.severity != "error"]
+        already = set(state.delivered)
         if resume and not retry_bounced:
-            bounced, stale = _bounces(log_path)
-            if stale:
-                note = (
-                    f"{stale} bounced record(s) in {log_path} are no longer counted as bounces (for example "
-                    "5.1.90, a daily limit) and will be tried again"
-                )
-                issues.append(Issue(None, "warning", note, where="send log"))
+            bounced = state.bounced
     if sender and not is_valid_address(sender):
         issues.insert(0, Issue(None, "error", f"invalid sender address {sender!r}"))
     if dry_run and transport is not None and not previewer:
@@ -525,18 +520,19 @@ def mail_merge(
         # another run may have sent and logged since validation.
         log = SendLog(log_path)
         try:
-            log.lock()
-            current = sent_addresses(log_path)
+            log.lock()  # also repairs a last line a crash cut short
+            state = _scan(log_path)
         except BaseException:
             log.close()
             raise
+        current = set(state.delivered)
         if current and not resume:
             log.close()
             issue = _reuse_issue(Path(log_path), current)
             raise DataError(_describe([issue]), [issue])
         if resume:
             already = current
-            bounced = set() if retry_bounced else bounced_addresses(log_path)
+            bounced = set() if retry_bounced else state.bounced
 
     active: Transport = DryRunTransport(output_dir)
     if transport is not None and (previewer or not dry_run):
@@ -574,10 +570,10 @@ def mail_merge(
                     time.sleep(min_interval)
                 attempted += 1
                 counts = False
-                state = _SendState()
+                call = _SendState()
                 try:
                     envelope = envelope if takes_envelope else None  # a dry-run previewer may not take it
-                    result, counts = _deliver(active, message, to, variant_label, dry_run, envelope, state)
+                    result, counts = _deliver(active, message, to, variant_label, dry_run, envelope, call)
                 except FatalSendError as exc:  # e.g. a quota or a failed reconnect: this one was not sent
                     # An unexpected exception from a transport says nothing about whether it was sent.
                     status = "uncertain" if isinstance(exc, TransportError) else "failed"
@@ -587,7 +583,7 @@ def mail_merge(
                     )
                     stop = exc
                 except BaseException:
-                    outcome = _interrupted(active, state) if log is not None else None
+                    outcome = _interrupted(active, call) if log is not None else None
                     if log is not None and outcome is not None:  # e.g. Ctrl-C awaiting the reply
                         status, detail = outcome
                         _write(log, Result(to, status, variant_label, str(message["Message-ID"]), detail), seed)
@@ -672,43 +668,76 @@ def _exception_text(exc: BaseException) -> str:
     return f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
 
 
-def _check_send_log(path: Path, resume: bool, keys: set[str]) -> tuple[set[str], Issue | None]:
+def _check_send_log(path: Path, resume: bool, retry_bounced: bool, keys: set[str]) -> tuple[_LogState, list[Issue]]:
     """Read the send log before a run, and say what is wrong with using it.
 
-    Returns the addresses the log records as sent or uncertain, and an issue:
-    an error when reusing the log could email people twice (or when a resume
-    would skip nobody because the log is missing or belongs to other people),
-    or a warning when a resume finds nothing to skip.
+    Returns what the log records, and issues: an error when reusing the log
+    could email people twice (or when a resume would skip nobody because the
+    log is missing or belongs to other people), when it is a symbolic link,
+    or when a damaged line may hide a sent message; warnings for damaged or
+    ignored lines, for ``bounced`` records that no longer count, and when a
+    resume finds nothing to skip.
     """
+
+    def error(text: str) -> tuple[_LogState, list[Issue]]:
+        return _LogState(), [Issue(None, "error", text, where="send log")]
+
     if path.is_symlink():
-        return set(), Issue(
+        return error(
+            f"{path} is a symbolic link; give the path of the log file itself, which is never written through a link"
+        )
+    try:
+        state = _scan(path)
+    except DataError as exc:
+        return error(str(exc))
+    issues = [
+        Issue(
             None,
-            "error",
-            f"{path} is a symbolic link; give the path of the log file itself, which is never written through a link",
+            "warning",
+            f"{path} line {number} is damaged; it names {address}, which is counted as uncertain",
             where="send log",
         )
-    logged = sent_addresses(path)
+        for number, address in state.damaged
+    ]
+    if state.ignored:
+        issues.append(
+            Issue(
+                None, "warning", f"{state.ignored} line(s) of {path} are not records and were ignored", where="send log"
+            )
+        )
+    logged = set(state.delivered)
     if not resume:
-        return logged, _reuse_issue(path, logged) if logged else None
+        return state, [_reuse_issue(path, logged), *issues] if logged else issues
+    if state.stale_bounces and not retry_bounced:
+        note = (
+            f"{state.stale_bounces} bounced record(s) in {path} are no longer counted as bounces (for example "
+            "5.1.90, a daily limit) and will be tried again"
+        )
+        issues.append(Issue(None, "warning", note, where="send log"))
     if not path.exists():
-        return logged, Issue(
-            None,
-            "error",
-            f"{path} does not exist, so resuming would skip nobody; check the file name "
-            "(leave out --resume for the first run of a mailing)",
-            where="send log",
-        )
+        return state, [
+            Issue(
+                None,
+                "error",
+                f"{path} does not exist, so resuming would skip nobody; check the file name "
+                "(leave out --resume for the first run of a mailing)",
+                where="send log",
+            )
+        ]
     if not logged:
-        return logged, Issue(None, "warning", f"{path} records no sent messages yet", where="send log")
-    if not logged & keys:
-        return logged, Issue(
-            None,
-            "error",
-            f"{path} records {len(logged)} address(es), and none of them is in this recipient data; "
-            "check that it is the log of this mailing",
-            where="send log",
+        issues.insert(0, Issue(None, "warning", f"{path} records no sent messages yet", where="send log"))
+    elif not logged & keys:
+        issues.insert(
+            0,
+            Issue(
+                None,
+                "error",
+                f"{path} records {len(logged)} address(es), and none of them is in this recipient data; "
+                "check that it is the log of this mailing",
+                where="send log",
+            ),
         )
-    return logged, None
+    return state, issues
 
 
 def _reuse_issue(path: Path, logged: set[str]) -> Issue:

@@ -16,6 +16,14 @@ log path that is a symbolic link is refused. The dry run's `.eml` files and
 the assignment table are created the same way. On Windows the folder's
 permissions decide who can read them.
 
+A crash can cut the last line short. The next run that sends repairs it once
+it holds the log: when the line names a recipient, that address is logged as
+`uncertain` in its place, since the message may have gone out. A damaged line
+in the middle of the log that names an address counts as `uncertain` too, and
+the preview warns about it. A damaged line that names nobody stops the run
+with its line number; check who was sent the message around it before you
+remove it.
+
 **Use one log file per mailing.** The log records *who has received this
 mailing*. Reusing it for a different mailing would skip everyone from the
 first one.
