@@ -4,30 +4,54 @@ on:
   push:
     branches: [main]
   pull_request:
+  schedule:
+    - cron: "17 6 * * 1"  # Mondays: new Python patch releases and runner images
+  workflow_dispatch:
 
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   test:
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest]
-        python-version: ["3.10", "3.11", "3.12", "3.13", "3.14"]
+        python-version: ["3.10", "3.11", "3.12", "3.13", "3.14", "3.15"]
         include:
+          - os: ubuntu-latest
+            python-version: "3.13"
+            coverage: true
           - os: windows-latest
-            python-version: "3.13"
+            python-version: "3.10"
+          - os: windows-latest
+            python-version: "3.15"
           - os: macos-latest
-            python-version: "3.13"
+            python-version: "3.10"
+          - os: macos-latest
+            python-version: "3.15"
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
         with:
           python-version: ${{ matrix.python-version }}
+          cache: pip
+          cache-dependency-path: pyproject.toml
       - run: python -m pip install -e ".[dev]"
-      - run: python -m pytest --cov=email_merge_tool --cov-report=term-missing
+      - name: Tests
+        if: ${{ !matrix.coverage }}
+        run: python -m pytest
+      - name: Tests with coverage (floor in pyproject.toml)
+        if: ${{ matrix.coverage }}
+        run: python -m pytest --cov=email_merge_tool --cov-report=term-missing
       - name: Run examples (offline dry runs)
         shell: bash
         run: |
@@ -39,11 +63,16 @@ jobs:
 
   lint:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
         with:
           python-version: "3.13"
+          cache: pip
+          cache-dependency-path: pyproject.toml
       - run: python -m pip install -e ".[dev]"
       - run: ruff check .
       - run: ruff format --check .
@@ -60,17 +89,43 @@ jobs:
             mypy "$target" || status=1
           done
           exit $status
+      - name: Audit the workflows (zizmor)
+        if: ${{ !cancelled() }}
+        uses: zizmorcore/zizmor-action@1b4550e929643b8b26a62303c6bd64814271a4f1  # v0.9.2
+        with:
+          advanced-security: false
+          version: 1.33.1
 
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
         with:
           python-version: "3.13"
-      - run: python -m pip install build
+      - run: python -m pip install build twine
       - run: python -m build
-      - name: Install the wheel and smoke-test the CLI
+      - run: python -m twine check --strict dist/*
+      - name: Test the installed wheel
+        shell: bash
         run: |
-          python -m pip install dist/*.whl
-          email-merge --version
+          python -m venv /tmp/wheel-env
+          /tmp/wheel-env/bin/python -m pip install "$(ls dist/*.whl)[dev]"
+          /tmp/wheel-env/bin/email-merge --version
+          /tmp/wheel-env/bin/python -m email_merge_tool --version
+          /tmp/wheel-env/bin/python -c "import email_merge_tool as m; assert 'site-packages' in m.__file__, m.__file__"
+          /tmp/wheel-env/bin/python -m pytest -p no:cacheprovider
+
+  # The one check for branch protection to require; it fails when any job above failed.
+  all-green:
+    if: always()
+    needs: [test, lint, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Fail if a required job failed or was cancelled
+        if: contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')
+        run: exit 1

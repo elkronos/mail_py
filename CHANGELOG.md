@@ -59,6 +59,7 @@
 - SMTP replies in `detail` read `ann@example.org (550 5.1.1 No such user)` instead of a Python dict of byte strings.
 - The tests send through a local SMTP server (aiosmtpd), including STARTTLS and implicit TLS with a test certificate authority. The `dev` extra installs aiosmtpd, hypothesis and trustme.
 - The `dev` extra pins ruff and adds mypy. CI type-checks the package and the examples with `mypy --strict` and fails below 90% branch coverage.
+- CI runs on Python 3.15, and on Windows and macOS with the oldest and newest supported versions.
 
 ### Removed
 - `tests/test_merge.py`, the 0.1 test file that could not be imported, and the settings that skipped it.

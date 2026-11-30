@@ -22,7 +22,7 @@ Gmail or Outlook) and fixes all of the above.
 | 4 | `credentials.get('email', credentials['username'])` evaluates `credentials['username']` first, so credentials with only `email` raise `KeyError`. **Confirmed.** | `main/merge.py:79` | Fixed: `SMTPConfig` |
 | 5 | The console script points at `mail_merge`, which requires arguments, so `email-merge` would crash with `TypeError`. The README's "command line" feature did not exist. | `setup.py:30` | Fixed: a real CLI (`cli.py`) |
 | 6 | Outlook was configured as implicit TLS on port 465. Outlook.com and Microsoft 365 use STARTTLS on port 587. | `main/merge.py:71-72` | Fixed: presets, with a test |
-| 7 | The tests could not run: they imported a non-existent package and names not exported by `__init__`. One test expected a `ValueError` for missing fields that the code never raised. `test_mail_merge_success` nests two `patch("builtins.open")` calls, so the inner one also serves the template read, and it patches `email_merge_tool.send_email`, which doesn't affect the reference used inside `merge.py`. | `tests/test_merge.py` | Replaced: 77 tests across 5 files, and CI on Python 3.10–3.14 (Linux) and on Windows and macOS |
+| 7 | The tests could not run: they imported a non-existent package and names not exported by `__init__`. One test expected a `ValueError` for missing fields that the code never raised. `test_mail_merge_success` nests two `patch("builtins.open")` calls, so the inner one also serves the template read, and it patches `email_merge_tool.send_email`, which doesn't affect the reference used inside `merge.py`. | `tests/test_merge.py` | Replaced by a new test suite, with CI on Python 3.10–3.15 on Linux and on 3.10 and 3.15 on Windows and macOS |
 
 ## Safety and correctness
 
