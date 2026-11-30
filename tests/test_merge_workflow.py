@@ -118,6 +118,9 @@ def test_body_empty_after_filling_fails_its_row(people):
     ]
     card = Template(subject="Hello", html='<p>{note}</p><img src="https://example.org/card.png" alt="A card">')
     assert len(mail_merge(card, rows, sender=SENDER).messages) == 4
+    both = Template(subject="Hello", text="{note}", html="<p>Hello {first_name}</p><p>{note}</p>")
+    message = mail_merge(both, rows, sender=SENDER).messages[1]
+    assert message.get_body(("plain",)).get_content().strip() == "Hello Bo"
 
 
 def test_large_html_gets_one_warning(people):

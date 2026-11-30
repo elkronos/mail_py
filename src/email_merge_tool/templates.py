@@ -720,6 +720,8 @@ class Template:
         html_body = fill(self.html, record, escape_html=True) if self.html is not None else None
         if self.text is not None:
             text_body = fill(self.text, record, escape_html=False)
+            if not text_body.strip() and html_body is not None:
+                text_body = html_to_text(html_body)  # as for a blank text template, instead of an empty part
         else:
             text_body = html_to_text(html_body or "")
         if not text_body.strip() and (html_body is None or not _HtmlFacts.of(html_body).images):

@@ -191,7 +191,9 @@ warnings are shown and the run goes on.
 | An HTML part over 90 KB, which Gmail clips (see [deliverability](deliverability.md#message-size-and-clipping)) | warning |
 
 A text body that is blank next to an HTML body is treated as missing, so the
-plain-text part is generated from the HTML instead of being sent empty.
+plain-text part is generated from the HTML instead of being sent empty. The
+same happens for one row when the text comes out blank once its placeholders
+are filled in.
 `allow_literal_braces=True` (`--allow-literal-braces`) turns off the brace
 checks. In code, `Template.lint(records)` returns the template-level checks as
 a list of `Issue` objects without sending anything:
