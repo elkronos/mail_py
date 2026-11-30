@@ -44,7 +44,8 @@ Without `--send`, the command validates everything, prints the first message
 | `--resume` | Skip addresses the log records as `sent`, `uncertain` or `bounced`. Needs `--log`; the log must exist and belong to this mailing. |
 | `--retry-bounced` | With `--resume`, send again to addresses the log records as `bounced` (unknown user or disabled mailbox). |
 | `--exclude FILE` | Addresses to skip (`.txt`, one per line, or `.csv`/`.json`). Every entry must be one valid address; see [reminder waves](guide/resume.md#reminder-waves). |
-| `--limit N` | Send at most N messages this run. |
+| `--limit N` | Attempt at most N messages this run. Failed, bounced and `uncertain` messages count, so a run never tries more than N. |
+| `--daily-limit N` | Send to at most N recipients in any 24 hours, counting `To`, `Cc` and `Bcc` of the messages `--log` records in the last 24 hours. Rows that don't fit wait for a later run. Needs `--log`. |
 | `--max-failures N` | Stop after N failed messages in a row (default 5; `0` never stops). Unknown or disabled addresses and full mailboxes don't count, with or without an enhanced status code (`5.1.1`, `5.2.2`, a plain `550 User unknown`). |
 | `--rate PER_MIN` | Maximum send rate (default 20 per minute; `0` for no limit). |
 | `--output-dir DIR` | Dry run: save every message as a `.eml` file. The `.eml` files an earlier dry run wrote to DIR are deleted first; other files are left alone. New files and a new DIR are readable by you only, and a symbolic link in place of a file stops the dry run. |

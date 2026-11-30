@@ -3,6 +3,7 @@
 ## Unreleased
 
 ### Added
+- `mail_merge(daily_limit=N)` and `email-merge --daily-limit N` cap the recipients sent to in any 24 hours, counted from the send log (`To`, `Cc` and `Bcc` of sent and `uncertain` messages), as providers count them. Rows that don't fit are skipped as `daily limit reached` for a later run, and the preview says how many wait. It needs a log.
 - The send log is an audit trail of each run. A `run` record starts every run that sends: the version, the process, SHA-256 fingerprints of each template (`templates.template_sha256`) and of the data, the exclusion list's size and fingerprint, the sender, the server and the options that decide who gets what. A `run_end` record counts the results and skips and says what stopped the run. Message records gain `run_id`, `cc`, `bcc` and `accepted` (the recipients the server took, so a refused `To` with an accepted `Cc` shows who has the message). Resume warns when a template changed since the last run. The CLI preview shows `Bcc`.
 - `read_log(path, all_records=True)` also yields the records that are not about one message; by default it yields message records only, as before.
 - Placeholders take a fallback for empty values: `{first_name|there}` gives "there" when the cell is empty or only spaces. The fallback is plain text and is HTML-escaped in HTML bodies, and a column whose every placeholder has a fallback gets no empty-value warning. `validate_recipients` has a matching `optional_fields=` argument. `{first_name|there}` used to be sent as written.
@@ -74,7 +75,7 @@
 - `load_address_list` and `normalize_address` are exported from the package.
 - The domain of an address must be letters, digits and hyphens, and invisible characters are rejected, so annotated entries such as `ann@example.org|2024` no longer count as addresses.
 - `Issue` has an optional `where` label. The CLI preview shows the send log's full path, and `--resume` needs `--log`.
-- Messages logged `uncertain` count toward `limit`. Exclusion lists may be UTF-16 text files, and missing values in a list are skipped.
+- `limit` (`--limit`) counts attempts: failed, bounced and `uncertain` messages count, so a run never tries more than `limit` messages. It used to count only sent and `uncertain` ones, so failures let a run go past it. Exclusion lists may be UTF-16 text files, and missing values in a list are skipped.
 - `Cc`, `Bcc`, `Reply-To` and `From` values follow the same address rules as recipients, and every header is checked to be writable before sending, so a bad header fails validation instead of stopping a run partway. `SMTPTransport(data_timeout=None)` waits without a limit.
 - `min_interval` (`--rate`) spaces failed attempts too, so a run that fails from its first message no longer sends a burst.
 - SMTP replies in `detail` read `ann@example.org (550 5.1.1 No such user)` instead of a Python dict of byte strings.

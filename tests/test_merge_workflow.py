@@ -1222,3 +1222,54 @@ def test_an_older_record_without_a_row_skips_every_row_of_its_address(fake_smtp,
     report = mail_merge(COURSE, _two_courses(), sender=SENDER, log_path=log, resume=True, allow_duplicates=True)
     assert [r.status for r in report.results] == ["skipped", "skipped", "dry_run"]  # an older record names no row
     assert any("without naming its row" in i.message for i in report.issues)
+
+
+def test_limit_counts_failed_attempts(people, fake_smtp, tmp_path):
+    rows = [*people, {"email": "ed@example.org", "first_name": "Ed", "dept": "bio", "id": "5"}]
+    fake_smtp.failures = [smtplib.SMTPRecipientsRefused({"ann@example.org": (550, b"5.7.1 policy")})]
+    report = mail_merge(TPL, rows, sender=SENDER, dry_run=False, transport=gmail(), log_path=tmp_path / "l", limit=3)
+    assert [r.status for r in report.results] == ["failed", "sent", "sent", "skipped", "skipped"]
+    assert [r.detail for r in report.results][3:] == ["limit reached"] * 2
+    assert len(fake_smtp.instances[0].sent) == 2
+
+
+def _log_line(hours_ago, **record):
+    from datetime import datetime, timedelta, timezone
+
+    when = datetime.now(timezone.utc) - timedelta(hours=hours_ago)
+    return json.dumps({"timestamp": when.isoformat(timespec="seconds"), **record}) + "\n"
+
+
+def test_daily_limit_counts_the_last_24_hours_with_cc(people, fake_smtp, tmp_path):
+    log = tmp_path / "log.jsonl"
+    log.write_text(
+        _log_line(1, to="ann@example.org", status="sent", cc=["lee@example.org"])  # 2 recipients
+        + _log_line(25, to="bo@example.org", status="sent"),  # more than a day ago
+        encoding="utf-8",
+    )
+    rows = [*people, {"email": "ed@example.org", "first_name": "Ed", "dept": "bio", "id": "5"}]
+    preview = mail_merge(TPL, rows, sender=SENDER, log_path=log, resume=True, daily_limit=4)
+    assert [(r.status, r.detail) for r in preview.results][2:] == [
+        ("dry_run", ""),
+        ("dry_run", ""),
+        ("skipped", "daily limit reached"),
+    ]
+    assert [i.message for i in preview.issues if i.where == "daily limit"] == [
+        "2 of 4 recipients used in the last 24 hours; 2 left, so 1 message(s) wait for a later run "
+        "(counts this log only)"
+    ]
+    report = mail_merge(
+        TPL, rows, sender=SENDER, dry_run=False, transport=gmail(), log_path=log, resume=True, daily_limit=4
+    )
+    assert [r.status for r in report.results] == ["skipped", "skipped", "sent", "sent", "skipped"]
+    cc = Template(subject="s", text="t", headers={"Cc": "lee@example.org"})
+    again = mail_merge(cc, rows, sender=SENDER, log_path=log, resume=True, daily_limit=5)
+    assert [r.detail for r in again.results][4] == "daily limit reached"  # 4 used, 1 left, and ed's costs 2
+    assert [r.status for r in mail_merge(cc, rows, sender=SENDER, log_path=log, resume=True, daily_limit=6).results][
+        4
+    ] == "dry_run"
+
+
+def test_daily_limit_needs_a_log(people):
+    with pytest.raises(ValueError, match="daily_limit needs log_path"):
+        mail_merge(TPL, people, sender=SENDER, daily_limit=10)

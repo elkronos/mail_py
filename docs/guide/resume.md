@@ -125,8 +125,25 @@ email-merge ... --send --log big.jsonl --limit 450            # day 1
 email-merge ... --send --log big.jsonl --limit 450 --resume   # each later day
 ```
 
-This sends at most 450 messages a run, and the rest are skipped (`limit
-reached`). Messages logged `uncertain` count toward the limit.
+This tries at most 450 messages a run, and the rest are skipped (`limit
+reached`). Every attempt counts, including messages that fail, bounce or are
+logged `uncertain`, so a run never tries more than 450.
+
+Providers count recipients over a rolling 24 hours, `Cc` and `Bcc` included,
+and runs don't always start at the same time. `--daily-limit N`
+(`daily_limit=` in Python) counts that way: it adds up the `To`, `Cc` and
+`Bcc` addresses of every message the log records as sent or `uncertain` in
+the last 24 hours, and this run sends only the rows that fit in what is
+left. The first row that doesn't fit, and every row after it, wait for a
+later run (`daily limit reached`), and the preview says how many. It counts
+this log only, so messages sent from the same account by other mailings or
+by hand aren't included; set it below the provider's limit. It needs
+`--log`. To work through a long list, run the same command with `--resume`
+every few hours from cron or Task Scheduler:
+
+```bash
+email-merge ... --send --yes --log big.jsonl --daily-limit 450 --resume
+```
 
 If the provider's own daily limit runs out first, its refusal (such as
 Gmail's `550 5.4.5 Daily user sending limit exceeded`) stops the run at once.

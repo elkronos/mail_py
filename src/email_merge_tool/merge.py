@@ -14,6 +14,7 @@ import secrets
 import time
 from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
 from email.errors import MessageError
 from email.message import EmailMessage
 from email.utils import getaddresses
@@ -194,6 +195,7 @@ def mail_merge(
     resume: bool = False,
     retry_bounced: bool = False,
     limit: int | None = None,
+    daily_limit: int | None = None,
     min_interval: float = 0.0,
     list_unsubscribe: str | None = None,
     one_click_unsubscribe: bool = False,
@@ -254,7 +256,15 @@ def mail_merge(
             ``uncertain``), and addresses it records as ``bounced``.
         retry_bounced: With ``resume``, send again to addresses the log
             records as ``bounced`` (for example after fixing a mail server).
-        limit: Send at most this many messages this run (e.g. a daily quota).
+        limit: Attempt at most this many messages this run (e.g. a daily
+            quota); failed, bounced and uncertain ones count, so a run never
+            tries more than ``limit`` messages.
+        daily_limit: Send to at most this many recipients in any 24 hours,
+            counted from the send log (``To``, ``Cc`` and ``Bcc`` of every
+            ``sent`` and ``uncertain`` message in the last 24 hours, this
+            run's included). Rows that do not fit are skipped (``daily limit
+            reached``) for a later run. Needs ``log_path``; it counts that
+            log only.
         min_interval: Seconds to wait between send attempts, failed ones
             included (rate limiting).
         list_unsubscribe: ``List-Unsubscribe`` header value: one or more
@@ -342,6 +352,10 @@ def mail_merge(
         raise ValueError("several templates given: pass seed= for random assignment, or variant_field=")
     if limit is not None and limit < 0:
         raise ValueError("limit must be >= 0")
+    if daily_limit is not None and daily_limit < 0:
+        raise ValueError("daily_limit must be >= 0")
+    if daily_limit is not None and log_path is None:
+        raise ValueError("daily_limit needs log_path: the log is where the last 24 hours are counted")
     if max_consecutive_failures < 0:
         raise ValueError("max_consecutive_failures must be >= 0 (0 turns the check off)")
     if max_message_size is not None and max_message_size < 0:
@@ -568,9 +582,24 @@ def mail_merge(
 
     if not resume:
         already, orphaned, bounced = {}, set(), set()
+    used = _used_today(state) if daily_limit is not None else 0
     planned, plan_issues = _plan(
-        rows, skip=skip, already=already, orphaned=orphaned, bounced=bounced, allow_duplicates=allow_duplicates
+        rows,
+        skip=skip,
+        already=already,
+        orphaned=orphaned,
+        bounced=bounced,
+        allow_duplicates=allow_duplicates,
+        limit=limit,
+        daily_left=None if daily_limit is None else max(daily_limit - used, 0),
     )
+    waiting = sum(p.reason == DAILY for p in planned)
+    if daily_limit is not None and waiting:
+        note = (
+            f"{used} of {daily_limit} recipients used in the last 24 hours; {max(daily_limit - used, 0)} left, "
+            f"so {waiting} message(s) wait for a later run (counts this log only)"
+        )
+        plan_issues.append(Issue(None, "warning", note, where="daily limit"))
     for issue in plan_issues:
         logger.warning("%s", issue)
     report.issues += plan_issues
@@ -599,17 +628,26 @@ def mail_merge(
         if resume:
             already, orphaned = state.delivered, state.orphaned
             bounced = set() if retry_bounced else state.bounced
+        if resume or daily_limit is not None:
+            used = _used_today(state) if daily_limit is not None else 0
             planned, _ = _plan(
-                rows, skip=skip, already=already, orphaned=orphaned, bounced=bounced, allow_duplicates=allow_duplicates
+                rows,
+                skip=skip,
+                already=already,
+                orphaned=orphaned,
+                bounced=bounced,
+                allow_duplicates=allow_duplicates,
+                limit=limit,
+                daily_left=None if daily_limit is None else max(daily_limit - used, 0),
             )
 
-    attempts = [p for p in planned if p.reason is None]
-    now = attempts if limit is None else attempts[:limit]  # the rest is left for a later run
+    now = [p for p in planned if p.reason is None]
+    later = [p for p in planned if p.reason in (LIMITED, DAILY)]  # left for a later run
     if not dry_run and not now:  # nothing to send: no connection, and nothing written to the log
         if log is not None:
             log.close()
         for p in planned:
-            result = Result(p.to, "skipped", _label(p, tpls), detail=p.reason or "limit reached")
+            result = Result(p.to, "skipped", _label(p, tpls), detail=p.reason or LIMITED)
             report.results.append(result)
             if progress is not None:
                 progress(result)
@@ -637,6 +675,7 @@ def mail_merge(
                 "weights": weights,
                 "variant_field": variant_field,
                 "limit": limit,
+                "daily_limit": daily_limit,
                 "resume": resume,
                 "retry_bounced": retry_bounced,
                 "allow_duplicates": allow_duplicates,
@@ -653,7 +692,7 @@ def mail_merge(
                 error.report = report
                 raise error from exc
             raise
-    delivered = attempted = 0
+    attempted = 0
     consecutive = 0  # failed messages in a row, not counting bad addresses
     takes_envelope = envelope_from is not None and _takes_envelope_from(active)
     finished = False
@@ -661,10 +700,10 @@ def mail_merge(
     try:
         _open(active)
         _check_size_limit(active, [(p.row, p.size) for p in now])
-        later = _size_issue(active, [(p.row, p.size) for p in attempts[len(now) :]])
-        if later is not None:
-            logger.warning("%s", later)
-            report.issues.append(later)
+        oversized = _size_issue(active, [(p.row, p.size) for p in later])
+        if oversized is not None:
+            logger.warning("%s", oversized)
+            report.issues.append(oversized)
         for planned_row in planned:
             to, envelope = planned_row.to, planned_row.envelope
             message = _message_of(planned_row)
@@ -678,8 +717,6 @@ def mail_merge(
             }
             if planned_row.reason is not None:  # skipped rows are counted in run_end, not logged one by one
                 result = Result(to, "skipped", variant_label, detail=planned_row.reason)
-            elif limit is not None and delivered >= limit:
-                result = Result(to, "skipped", variant_label, detail="limit reached")
             else:
                 if attempted and min_interval and not dry_run:
                     time.sleep(min_interval)
@@ -706,8 +743,6 @@ def mail_merge(
                         call.accepted = _accepted_by(active) if status == "failed" else None
                         stop = exc
                     call.result = result
-                    if result.status in {"sent", "dry_run", "uncertain"}:  # an uncertain one most likely went out
-                        delivered += 1
                     if dry_run:
                         report.messages.append(message)
                     if result.status == "sent":
@@ -1120,6 +1155,8 @@ def _envelope_sender(value: str) -> str:
 ORPHANED = "may have been sent when an earlier run stopped (no outcome was logged)"
 ALREADY = "already in the send log"
 BOUNCED = "bounced in an earlier run (retry_bounced or --retry-bounced sends to it again)"
+LIMITED = "limit reached"
+DAILY = "daily limit reached"
 
 
 class _Planned(NamedTuple):
@@ -1147,11 +1184,16 @@ def _plan(
     orphaned: Collection[str],
     bounced: Collection[str],
     allow_duplicates: bool = False,
+    limit: int | None = None,
+    daily_left: int | None = None,
 ) -> tuple[list[_Planned], list[Issue]]:
     """``rows`` with each one's skip detail filled in (``reason``), None for a row to send, and warnings.
 
     The first that applies wins: excluded, already in the send log, a
-    'sending' record without an outcome (:data:`ORPHANED`), bounced.
+    'sending' record without an outcome (:data:`ORPHANED`), bounced, the
+    ``limit`` of attempts reached, then ``daily_left`` recipients used up:
+    the first row whose recipients do not fit, and every row to send after
+    it, wait for a later run.
     ``already`` maps each logged address to the row keys it was sent for.
     Without ``allow_duplicates`` an address in the log skips its row. With
     it, only the rows whose key the log records are skipped, so a resumed
@@ -1164,6 +1206,8 @@ def _plan(
         keys_of.setdefault(p.key, set()).add(p.row_key)
     issues: list[Issue] = []
     unmatched: set[str] = set()
+    taken = spent = 0  # rows to send so far, and their recipients
+    full = False  # a row did not fit in daily_left
     planned = []
     for p in rows:
         reason = None
@@ -1188,8 +1232,23 @@ def _plan(
                 reason = ORPHANED if p.key in orphaned else ALREADY
         if reason is None and p.key in bounced:
             reason = BOUNCED
+        if reason is None and limit is not None and taken >= limit:
+            reason = LIMITED
+        elif reason is None and daily_left is not None:
+            cost = len({p.key} | {normalize_address(a) for a in [*p.cc, *p.bcc]})
+            if full or cost > daily_left - spent:
+                full, reason = True, DAILY
+            else:
+                spent += cost
+        taken += reason is None
         planned.append(p._replace(reason=reason))
     return planned, issues
+
+
+def _used_today(state: _LogState) -> int:
+    """Recipients of the messages the log records as sent or uncertain in the last 24 hours."""
+    since = datetime.now(timezone.utc) - timedelta(hours=24)
+    return sum(count for when, count in state.recent if when >= since)
 
 
 def _row_keys(records: Sequence[Mapping[str, object]]) -> list[str]:

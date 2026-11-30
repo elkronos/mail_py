@@ -298,3 +298,10 @@ def test_nothing_to_send_stops_before_the_prompt(files, fake_smtp, capsys, monke
     assert main(send) == 0
     assert "Nothing to send: skipped: 2 (already in the send log: 2)." in capsys.readouterr().out
     assert len(fake_smtp.instances) == 1  # never connected again
+
+
+def test_daily_limit_needs_a_log(files, capsys):
+    with pytest.raises(SystemExit) as info:
+        main(_send_args(files, "--no-log", "--daily-limit", "100"))
+    assert info.value.code == 2
+    assert "--daily-limit needs --log" in capsys.readouterr().err

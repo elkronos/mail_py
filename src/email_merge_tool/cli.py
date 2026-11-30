@@ -135,7 +135,13 @@ def build_parser() -> argparse.ArgumentParser:
         help="with --resume, send again to addresses --log records as bounced (unknown user, disabled mailbox)",
     )
     g.add_argument("--exclude", metavar="FILE", help="addresses to skip (.txt one per line, or .csv/.json)")
-    g.add_argument("--limit", type=int, help="send at most N messages this run")
+    g.add_argument("--limit", type=int, metavar="N", help="attempt at most N messages this run (failed ones count)")
+    g.add_argument(
+        "--daily-limit",
+        type=int,
+        metavar="N",
+        help="send to at most N recipients (To, Cc and Bcc) in any 24 hours, counted from --log",
+    )
     g.add_argument(
         "--max-failures",
         type=int,
@@ -210,6 +216,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         parser.error("--resume needs --log FILE: the log of the run you are continuing")
     if args.retry_bounced and not args.resume:
         parser.error("--retry-bounced needs --resume: only a resumed run skips bounced addresses")
+    if args.daily_limit is not None and not args.log:
+        parser.error("--daily-limit needs --log: the log is where the last 24 hours are counted")
+    if args.daily_limit is not None and args.daily_limit < 0:
+        parser.error("--daily-limit must be 0 or more")
     if args.max_failures < 0:
         parser.error("--max-failures must be 0 (never stop) or more")
     if args.max_size < 0:
@@ -235,6 +245,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             resume=args.resume,
             retry_bounced=args.retry_bounced,
             limit=args.limit,
+            daily_limit=args.daily_limit,
             list_unsubscribe=args.list_unsubscribe,
             one_click_unsubscribe=args.one_click,
             extra_headers=_header_options(args.header),
