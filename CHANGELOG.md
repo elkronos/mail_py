@@ -47,6 +47,7 @@
 - Non-ASCII attachment names too long for one header line, such as 120 Chinese characters, are written as RFC 2231 pieces. They used to fail the row with "Content-Disposition must be ASCII".
 
 ### Changed
+- Attachments with an extension outside the tool's table, such as `.c` or `.py`, are sent as `application/octet-stream`. Their type used to come from Python's own table, which differs between Python releases. The table gains `.js`, `.css`, `.yaml`, `.toml`, fonts, and more audio and video types.
 - A transport passed to a dry run adds a warning that it is not used. A transport whose `delivers` attribute is false, such as `DryRunTransport`, makes the run a dry run even with `dry_run=False`: results are `dry_run` and nothing is logged. `DryRunTransport` with `dry_run=False` used to log every recipient as `sent`, so a later real resume skipped them all. Passing both `output_dir=` and a `DryRunTransport` is an error.
 - `Template` takes keyword arguments. Positional arguments still work but raise a `DeprecationWarning`, because `Template("Hi", "<p>x</p>")` sent the HTML as plain text. A `Template` is hashable, and its `headers` are read-only, so a header added after creation can no longer skip the header checks.
 - With `--security none`, `--port` defaults to 25 instead of 587.

@@ -4,9 +4,7 @@ from __future__ import annotations
 
 import base64
 import copy
-import functools
 import io
-import mimetypes
 import quopri
 import re
 import secrets
@@ -104,20 +102,26 @@ def _verbatim_header(name: str, tokens: Sequence[str]) -> BaseHeader:
 
 
 # Attachment types by file extension, so a file gets the same type on every
-# machine and Python version. Other extensions fall back to the standard
-# library's built-in table (never the system's mime.types), then to
-# application/octet-stream.
+# machine and Python version. Other extensions are application/octet-stream:
+# the standard library's table changes between Python releases (.js, .yaml and
+# fonts among others), and the system's mime.types between machines.
 _ATTACHMENT_TYPES = {
     ".7z": "application/x-7z-compressed",
+    ".aac": "audio/aac",
+    ".ai": "application/postscript",
+    ".avi": "video/x-msvideo",
     ".avif": "image/avif",
     ".bmp": "image/bmp",
+    ".css": "text/css",
     ".csv": "text/csv",
     ".doc": "application/msword",
     ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
     # message/rfc822 may not be base64-encoded (RFC 2046 section 5.2.1), and
     # rewriting the attached message to 7bit would change it.
     ".eml": "application/octet-stream",
+    ".eps": "application/postscript",
     ".epub": "application/epub+zip",
+    ".flac": "audio/flac",
     ".gif": "image/gif",
     ".gz": "application/gzip",
     ".heic": "image/heic",
@@ -126,31 +130,50 @@ _ATTACHMENT_TYPES = {
     ".ics": "text/calendar",
     ".jpeg": "image/jpeg",
     ".jpg": "image/jpeg",
+    ".js": "text/javascript",
     ".json": "application/json",
     ".m4a": "audio/mp4",
+    ".markdown": "text/markdown",
     ".md": "text/markdown",
+    ".mjs": "text/javascript",
+    ".mkv": "video/x-matroska",
     ".mov": "video/quicktime",
     ".mp3": "audio/mpeg",
     ".mp4": "video/mp4",
+    ".mpeg": "video/mpeg",
+    ".mpg": "video/mpeg",
     ".odp": "application/vnd.oasis.opendocument.presentation",
     ".ods": "application/vnd.oasis.opendocument.spreadsheet",
     ".odt": "application/vnd.oasis.opendocument.text",
+    ".oga": "audio/ogg",
+    ".ogg": "audio/ogg",
+    ".otf": "font/otf",
     ".pdf": "application/pdf",
     ".png": "image/png",
     ".ppt": "application/vnd.ms-powerpoint",
     ".pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+    ".ps": "application/postscript",
     ".rar": "application/vnd.rar",
     ".rtf": "application/rtf",
     ".svg": "image/svg+xml",
+    ".tar": "application/x-tar",
     ".tif": "image/tiff",
     ".tiff": "image/tiff",
+    ".toml": "application/toml",
     ".tsv": "text/tab-separated-values",
+    ".ttf": "font/ttf",
     ".txt": "text/plain",
+    ".vtt": "text/vtt",
     ".wav": "audio/wav",
+    ".webm": "video/webm",
     ".webp": "image/webp",
+    ".woff": "font/woff",
+    ".woff2": "font/woff2",
     ".xls": "application/vnd.ms-excel",
     ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
     ".xml": "application/xml",
+    ".yaml": "application/yaml",
+    ".yml": "application/yaml",
     ".zip": "application/zip",
 }
 
@@ -169,20 +192,14 @@ def attachment_name(path: str | Path) -> str:
     return "".join("_" if unicodedata.category(c) in ("Cc", "Cf") or c in '"\\/' else c for c in name)
 
 
-@functools.cache
-def _builtin_types() -> mimetypes.MimeTypes:
-    return mimetypes.MimeTypes()  # the standard library's own table, without the system's files
-
-
 def attachment_type(name: str) -> str:
-    """The MIME type an attachment named ``name`` is sent as."""
-    suffix = Path(name).suffix.lower()
-    if suffix in _ATTACHMENT_TYPES:
-        return _ATTACHMENT_TYPES[suffix]
-    ctype, encoding = _builtin_types().guess_type(name)
-    if ctype is None or encoding is not None:  # unknown, or compressed (e.g. .tar.bz2)
-        return "application/octet-stream"
-    return ctype
+    """The MIME type an attachment named ``name`` is sent as.
+
+    It comes from the tool's own table of extensions, so it is the same on
+    every machine and Python version; other extensions are
+    ``application/octet-stream``.
+    """
+    return _ATTACHMENT_TYPES.get(Path(name).suffix.lower(), "application/octet-stream")
 
 
 def _attach(msg: EmailMessage, data: bytes, name: str) -> None:

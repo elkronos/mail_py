@@ -25,7 +25,15 @@ from email_merge_tool import (
     mail_merge,
 )
 from email_merge_tool.cli import main
-from email_merge_tool.message import POLICY, _attach, attachment_name, message_id, needs_smtputf8, wire_bytes
+from email_merge_tool.message import (
+    POLICY,
+    _attach,
+    attachment_name,
+    attachment_type,
+    message_id,
+    needs_smtputf8,
+    wire_bytes,
+)
 from email_merge_tool.templates import RenderedMessage
 
 SENDER = "Study Team <team@example.org>"
@@ -259,6 +267,26 @@ def test_eml_and_text_attachments(tmp_path):
 )
 def test_attachment_types_do_not_depend_on_the_machine(tmp_path, suffix, ctype):
     assert attach(tmp_path, "file" + suffix)[1].get_content_type() == ctype
+
+
+@pytest.mark.parametrize(
+    ("name", "ctype"),
+    [
+        ("app.js", "text/javascript"),
+        ("config.yaml", "application/yaml"),
+        ("font.ttf", "font/ttf"),
+        ("song.flac", "audio/flac"),
+        ("clip.avi", "video/x-msvideo"),
+        ("package.deb", "application/octet-stream"),
+        ("manual.texi", "application/octet-stream"),
+        ("graph.n3", "application/octet-stream"),
+        ("dump.sql", "application/octet-stream"),
+    ],
+)
+def test_attachment_types_are_the_same_on_every_python_version(name, ctype):
+    # Python's own table gives .js as application/javascript before 3.12,
+    # .yaml and fonts only from 3.14, and .avi as video/vnd.avi from 3.14.
+    assert attachment_type(name) == ctype
 
 
 def test_long_ascii_attachment_name_is_one_plain_parameter(tmp_path):

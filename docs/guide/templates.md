@@ -158,9 +158,9 @@ files. Paths in that column are separated by `;` and may contain placeholders.
 
 - **Type:** from the file extension, using a table built into the tool, so a
   file gets the same type on every machine and Python version (`.pdf`,
-  `.docx`, `.xlsx`, `.ics`, images, archives and so on). Unknown extensions are
-  sent as `application/octet-stream`, and so are `.eml` files, so a forwarded
-  message arrives byte for byte.
+  `.docx`, `.xlsx`, `.ics`, images, audio, video, fonts, archives and so on).
+  Extensions outside the table are sent as `application/octet-stream`, and so
+  are `.eml` files, so a forwarded message arrives byte for byte.
 - **Text files** such as `.csv`, `.txt` and `.ics` that are valid UTF-8 are
   labelled `charset="utf-8"`, so accented characters display correctly.
 - **File name:** the file's own name, with control characters, quotes,
