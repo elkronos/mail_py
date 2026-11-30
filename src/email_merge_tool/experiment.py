@@ -738,6 +738,8 @@ def _check_options(
     weights: Sequence[Weight] | None,
     variant_field: str | None,
     assignments_path: object,
+    variants_from: object = None,
+    variant_map: Mapping[str, str] | None = None,
 ) -> None:
     """Refuse experiment options that contradict each other or that the chosen design would ignore.
 
@@ -749,10 +751,19 @@ def _check_options(
             "use either seed (--seed) for random assignment or variant_field (--variant-field) for arms "
             "you assigned yourself, not both"
         )
-    if template_count > 1 and seed is None and variant_field is None:
+    if variants_from is not None and (seed is not None or variant_field is not None):
+        given = "seed (--seed)" if seed is not None else "variant_field (--variant-field)"
+        raise ValueError(f"variants_from (--variants-from) takes the arms from a table; leave out {given}")
+    if variant_map is not None and variants_from is None:
         raise ValueError(
-            "several templates given: pass seed (--seed) for random assignment, or variant_field "
-            "(--variant-field) to name each row's template"
+            "variant_map (--variant-map) renames the arms of an assignment table, and variants_from "
+            "(--variants-from) was not given"
+        )
+    if template_count > 1 and seed is None and variant_field is None and variants_from is None:
+        raise ValueError(
+            "several templates given: pass seed (--seed) for random assignment, variant_field "
+            "(--variant-field) to name each row's template, or variants_from (--variants-from) to take the "
+            "arms from an assignment table"
         )
     unused = [
         name
@@ -768,6 +779,8 @@ def _check_options(
         where = ""
         if variant_field is not None:
             where = "; with variant_field (--variant-field) the arms come from that column"
+        elif variants_from is not None:
+            where = "; with variants_from (--variants-from) the arms come from that table"
         raise ValueError(f"{listed} only apply to random assignment, which needs seed (--seed){where}")
     if seed is None:
         return
@@ -808,8 +821,10 @@ def _plan_arms(
     weights: Sequence[Weight] | None = None,
     variant_field: str | None = None,
     assignments_path: str | Path | None = None,
+    variants_from: str | Path | None = None,
+    variant_map: Mapping[str, str] | None = None,
 ) -> _ArmPlan:
-    """Decide each record's arm for ``mail_merge``: random (``seed``), from a column, or the one template.
+    """Decide each record's arm for ``mail_merge``: random (``seed``), from a column, from a table, or the one template.
 
     With ``seed`` and an ``assignments_path`` that exists, the table's arms are
     kept: its settings must match this run's, and units not in it are
@@ -829,6 +844,8 @@ def _plan_arms(
             weights=weights,
             assignments_path=assignments_path,
         )
+    elif variants_from is not None:
+        _table_arms(plan, records, tpls, to_field=to_field, path=Path(variants_from), variant_map=variant_map)
     elif variant_field is not None:
         for row, record in enumerate(records, start=1):
             arm = record[variant_field]
@@ -1058,6 +1075,71 @@ def _random_arms(
                 python=None,
             )
     plan.table = table
+
+
+def _table_arms(
+    plan: _ArmPlan,
+    records: Sequence[Mapping[str, str]],
+    tpls: Mapping[str, Template],
+    *,
+    to_field: str,
+    path: Path,
+    variant_map: Mapping[str, str] | None,
+) -> None:
+    """Each record's arm from the assignment table at ``path``, renamed by ``variant_map``; the table is not written.
+
+    Raises:
+        ValueError: ``variant_map`` leaves out an arm of the table or names
+            something that is not a template, or (without a map) an arm of
+            the table is not a template.
+    """
+    try:
+        table = _read_table(path)
+    except DataError as exc:
+        plan.issues.append(Issue(None, "error", str(exc), where="variants_from"))
+        return
+    except OSError as exc:
+        plan.issues.append(Issue(None, "error", f"cannot read {path}: {exc}", where="variants_from"))
+        return
+    if table.key == "id":
+        text = f"{path} is keyed by id: pass id_field (--id-field) with the column it was made with"
+        plan.issues.append(Issue(None, "error", text, where="variants_from"))
+        return
+    arms = list(dict.fromkeys(row.variant for row in table.rows.values()))
+    if variant_map is not None:
+        mapping = dict(variant_map)
+        for arm in arms:
+            if arm not in mapping:
+                raise ValueError(
+                    f"variant_map (--variant-map) does not say what arm {arm!r} of {path} becomes; "
+                    f"add {arm}=TEMPLATE, or {arm}= to send it nothing in this run"
+                )
+        for arm, target in mapping.items():
+            if target and target not in tpls:
+                raise ValueError(
+                    f"variant_map (--variant-map) gives arm {arm!r} the template {target!r}, which is not one of "
+                    f"{sorted(tpls)}"
+                )
+    else:
+        mapping = {arm: arm for arm in arms}
+        for arm in arms:
+            if arm not in tpls:
+                raise ValueError(
+                    f"arm {arm!r} of {path} is not one of the templates {sorted(tpls)}; pass variant_map "
+                    "(--variant-map) to say which template each arm gets"
+                )
+    for index, record in enumerate(records):
+        address = normalize_address(_cell(record, to_field))
+        row = table.rows.get(address)
+        if row is None:
+            plan.issues.append(Issue(index + 1, "error", f"{address} is not in the assignment table {path}"))
+            continue
+        target = mapping[row.variant]
+        if target:
+            plan.arms[index] = plan.labels[index] = target
+        else:
+            plan.reasons[index] = f"arm {row.variant!r} is not sent in this run (variant_map)"
+        plan.assignments.append(Assignment(address, row.variant, row.stratum, None, row.cluster, row.block))
 
 
 def _integer_ratio(weights: Sequence[Fraction]) -> list[int]:

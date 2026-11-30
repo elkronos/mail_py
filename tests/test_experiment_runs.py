@@ -224,6 +224,10 @@ def test_strata_spelling_warning():
         ((CONTROL, PERSONAL), {"seed": "  "}, r"seed \(--seed\) is empty"),
         ((CONTROL, PERSONAL), {"seed": 1, "strata": "variant"}, "strata column 'variant' has the name"),
         ((CONTROL, PERSONAL), {}, r"several templates given: pass seed \(--seed\)"),
+        ((CONTROL,), {"variant_map": {"a": "b"}}, r"variant_map \(--variant-map\) renames .* was not given"),
+        ((CONTROL,), {"variants_from": "t.csv", "seed": 1}, r"variants_from .* leave out seed \(--seed\)"),
+        ((CONTROL,), {"variants_from": "t.csv", "variant_field": "x"}, r"leave out variant_field"),
+        ((CONTROL,), {"variants_from": "t.csv", "strata": "dept"}, r"the arms come from that table"),
     ],
 )
 def test_options_without_effect_raise(templates, options, error):
@@ -239,3 +243,52 @@ def test_balance_rows():
     assert {arm for _, arm, _ in balance} == {"control", "personal"}
     for stratum in (("bio",), ("chem",)):
         assert sorted(n for s, _, n in balance if s == stratum) == [2, 3]
+
+
+REMIND_A = Template(subject="Reminder", text="A reminder.", name="remind_a")
+REMIND_B = Template(subject="Reminder, {first_name}", text="Dear {first_name}, a reminder.", name="remind_b")
+
+
+def test_variants_from_with_rename_map(tmp_path):
+    path = tmp_path / "assignments.csv"
+    run(panel(8), path)
+    first = arms(path)
+    table = path.read_bytes(), design_path(path).read_bytes()
+    mapping = {"control": "remind_a", "personal": "remind_b"}
+    report = mail_merge([REMIND_A, REMIND_B], panel(8), sender=SENDER, variants_from=path, variant_map=mapping)
+    assert {r.to: r.variant for r in report.results} == {a: mapping[v] for a, v in first.items()}
+    for message in report.messages:
+        assert (message["Subject"] == "Reminder") is (first[message["To"]] == "control")
+    assert {(a.address, a.variant) for a in report.assignments} == set(first.items())
+    assert (path.read_bytes(), design_path(path).read_bytes()) == table  # only read
+
+    # An arm mapped to "" gets nothing in this run.
+    report = mail_merge(
+        [REMIND_A], panel(8), sender=SENDER, variants_from=path, variant_map={"control": "remind_a", "personal": ""}
+    )
+    skipped = {r.to for r in report.results if r.status == "skipped"}
+    assert skipped == {a for a, v in first.items() if v == "personal"}
+    for r in report.results:
+        if r.status == "skipped":
+            assert r.detail == "arm 'personal' is not sent in this run (variant_map)" and r.variant is None
+        else:
+            assert r.variant == "remind_a"
+    assert len(report.messages) == 8 - len(skipped)
+
+    with pytest.raises(ValueError, match="does not say what arm 'personal' of .* becomes"):
+        mail_merge([REMIND_A], panel(8), sender=SENDER, variants_from=path, variant_map={"control": "remind_a"})
+    with pytest.raises(ValueError, match="gives arm 'personal' the template 'remind_c', which is not one of"):
+        mail_merge(
+            [REMIND_A], panel(8), sender=SENDER, variants_from=path, variant_map={**mapping, "personal": "remind_c"}
+        )
+    with pytest.raises(ValueError, match="arm '(control|personal)' of .* is not one of the templates"):
+        mail_merge([REMIND_A, REMIND_B], panel(8), sender=SENDER, variants_from=path)
+    with pytest.raises(DataError, match="row 9: p8@example.org is not in the assignment table"):
+        mail_merge([REMIND_A, REMIND_B], panel(9), sender=SENDER, variants_from=path, variant_map=mapping)
+
+
+def test_variants_from_without_a_map_uses_the_arm_names(tmp_path):
+    path = tmp_path / "assignments.csv"
+    run(panel(6), path)
+    report = mail_merge([CONTROL, PERSONAL], panel(6), sender=SENDER, variants_from=path)
+    assert {r.to: r.variant for r in report.results} == arms(path)

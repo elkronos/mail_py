@@ -34,6 +34,8 @@ Without `--send`, the command validates everything, prints the first message
 | `--weights 2,1` | Allocation ratio between templates, in their order (default equal). Numbers or fractions, such as `2,1` or `1/3,2/3`; only the ratio matters. |
 | `--variant-field COLUMN` | Use a column naming each row's template, instead of `--seed`. |
 | `--assignments FILE` | The assignment table (CSV), with its design record in `FILE.json`. If FILE exists, its arms are kept: its settings must match this run's, and people not in it are randomized as a new block and added. It is written after validation, on dry runs too. A new file is readable by you only; a symbolic link at FILE is replaced, not followed. |
+| `--variants-from FILE` | Take each row's arm from this assignment table instead of `--seed`, for example to send a reminder that matches each arm. The table is only read, and every row must be in it. |
+| `--variant-map ARM=TEMPLATE` | With `--variants-from`, send the table's arm ARM the template TEMPLATE (the template's file name without its suffix); `ARM=` sends that arm nothing in this run. Give one for every arm of the table. Repeatable. |
 | `--send` | Send for real. Requires `--log FILE` or `--no-log`. |
 | `-y, --yes` | Skip the confirmation prompt. |
 | `--service NAME` | `gmail`, `outlook` or `office365`. |

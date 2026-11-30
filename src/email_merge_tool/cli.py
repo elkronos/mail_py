@@ -124,7 +124,23 @@ def build_parser() -> argparse.ArgumentParser:
     g.add_argument("--strata", action="append", metavar="COLUMN", help="stratify assignment on this column")
     g.add_argument("--weights", metavar="W1,W2,...", help="allocation ratio between templates, e.g. 2,1 or 1/3,2/3")
     g.add_argument("--variant-field", metavar="COLUMN", help="column naming each row's template instead of --seed")
-    g.add_argument("--assignments", metavar="FILE", help="write the assignment table to this CSV")
+    g.add_argument(
+        "--assignments",
+        metavar="FILE",
+        help="assignment table (CSV); if FILE exists its arms are kept and new people are added as a new block",
+    )
+    g.add_argument(
+        "--variants-from",
+        metavar="FILE",
+        help="take each row's arm from this assignment table instead of --seed (read only), e.g. for a reminder",
+    )
+    g.add_argument(
+        "--variant-map",
+        action="append",
+        metavar="ARM=TEMPLATE",
+        help="with --variants-from, send ARM the template TEMPLATE (its file name without suffix); "
+        "ARM= sends ARM nothing; repeat for each arm",
+    )
 
     g = p.add_argument_group("sending")
     g.add_argument("--send", action="store_true", help="send for real (otherwise dry run); needs --log or --no-log")
@@ -236,6 +252,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         parser.error("--max-failures must be 0 (never stop) or more")
     if args.max_size < 0:
         parser.error("--max-size must be 0 (no limit) or more")
+    variant_map: dict[str, str] | None = None
+    if args.variant_map:
+        variant_map = {}
+        for item in args.variant_map:
+            arm, sep, template = item.partition("=")
+            if not sep or not arm.strip():
+                parser.error(f"--variant-map needs ARM=TEMPLATE (or ARM= to send an arm nothing), got {item!r}")
+            if arm.strip() in variant_map:
+                parser.error(f"--variant-map gives arm {arm.strip()!r} twice")
+            variant_map[arm.strip()] = template.strip()
     sending = False
     stop = _StopOnSignal()
     try:
@@ -253,6 +279,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             weights=weights,
             variant_field=args.variant_field,
             assignments_path=args.assignments,
+            variants_from=args.variants_from,
+            variant_map=variant_map,
             exclude=[Path(p) for p in args.exclude] if args.exclude else None,
             log_path=args.log,
             resume=args.resume,
@@ -271,7 +299,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         # Always validate with a dry run first; it is also what --send confirms.
         preview = mail_merge(templates, args.data, dry_run=True, output_dir=args.output_dir, **common)
         _show_preview(preview, args.preview)
-        for line in _assignment_lines(preview, [t.name for t in templates], args.strata or [], args.variant_field):
+        source = None
+        if args.variant_field:
+            source = f"--variant-field {args.variant_field}"
+        elif args.variants_from:
+            source = f"--variants-from {args.variants_from}"
+        arms = [] if args.variants_from else [t.name for t in templates]
+        for line in _assignment_lines(preview, arms, args.strata or [], source):
             print(line)
         if preview.skipped:
             print(_skipped_line(preview))
@@ -467,17 +501,20 @@ def _show_preview(report: MergeReport, count: int) -> None:
 
 
 def _assignment_lines(
-    report: MergeReport, arms: Sequence[str], strata: Sequence[str], variant_field: str | None
+    report: MergeReport, arms: Sequence[str], strata: Sequence[str], source: str | None = None
 ) -> list[str]:
-    """``Assignment: a=12, b=12`` with every arm, and one line per stratum when the assignment was stratified."""
+    """``Assignment: a=12, b=12`` with every arm, and one line per stratum when the assignment was stratified.
+
+    ``source`` names the option the arms came from when they were not drawn, as ``--variant-field arm``.
+    """
     if not report.assignments:
         return []
     counts: dict[str, int] = {}
     for a in report.assignments:
         counts[a.variant] = counts.get(a.variant, 0) + 1
     names = sorted(set(arms) | set(counts))
-    source = f" (from --variant-field {variant_field})" if variant_field else ""
-    lines = ["Assignment: " + ", ".join(f"{n}={counts.get(n, 0)}" for n in names) + source]
+    origin = f" (from {source})" if source else ""
+    lines = ["Assignment: " + ", ".join(f"{n}={counts.get(n, 0)}" for n in names) + origin]
     by_stratum: dict[tuple[str, ...], dict[str, int]] = {}
     for stratum, arm, n in report.balance():
         by_stratum.setdefault(stratum, {})[arm] = n

@@ -408,3 +408,23 @@ def test_every_exclude_file_applies(files, fake_smtp, capsys):
     assert f"Skipped: 1 excluded ({files / 'unsub.txt'}), 1 excluded ({files / 'resp.txt'})" in out
     assert main(_send_args(files, "--log", str(files / "log.jsonl"), *lists)) == 0
     assert fake_smtp.instances == []  # nobody left to send to, so no connection
+
+
+def test_cli_variants_from(files, capsys):
+    args = _two_arms(files, [("Bio", "b")] * 4)
+    table = files / "a.csv"
+    assert main([*args, "--from", "t@example.org", "--seed", "1", "--assignments", str(table)]) == 0
+    capsys.readouterr()
+    (files / "r1.txt").write_text("Subject: Reminder one\n\nHi\n", encoding="utf-8")
+    (files / "r2.txt").write_text("Subject: Reminder two\n\nHi\n", encoding="utf-8")
+    reminder = ["-t", str(files / "r1.txt"), "-t", str(files / "r2.txt"), "-d", str(files / "people.csv")]
+    maps = ["--variant-map", "invite=r1", "--variant-map", "b=r2"]
+    code = main([*reminder, "--from", "t@example.org", "--variants-from", str(table), *maps, "--preview", "4"])
+    out = capsys.readouterr().out
+    assert code == 0
+    assert f"Assignment: b=2, invite=2 (from --variants-from {table})" in out
+    assert out.count("Subject: Reminder one") == 2 and out.count("Subject: Reminder two") == 2
+    with pytest.raises(SystemExit) as info:
+        main([*reminder, "--from", "t@example.org", "--variants-from", str(table), "--variant-map", "invite"])
+    assert info.value.code == 2
+    assert "--variant-map needs ARM=TEMPLATE" in capsys.readouterr().err

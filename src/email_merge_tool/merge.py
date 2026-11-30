@@ -215,6 +215,8 @@ def mail_merge(
     weights: Sequence[float] | None = None,
     variant_field: str | None = None,
     assignments_path: str | Path | None = None,
+    variants_from: str | Path | None = None,
+    variant_map: Mapping[str, str] | None = None,
     exclude: object = None,
     log_path: str | Path | None = None,
     resume: bool = False,
@@ -267,12 +269,25 @@ def mail_merge(
             :class:`DryRunTransport`, makes the run a dry run either way.
         dry_run: Build and validate all messages without sending (default).
         to_field: Column holding each recipient's address.
-        seed: Random seed for assigning variants. Record it with your results.
+        seed: Random seed for assigning variants (an integer or text). Record
+            it with your results. It needs at least two templates.
         strata: Column(s) to stratify (block) the random assignment on.
-        weights: Relative allocation to each template, e.g. ``[1, 1]``.
+        weights: Relative allocation to each template, in their order, e.g.
+            ``[2, 1]`` or ``["1/3", "2/3"]``; only the ratio matters.
         variant_field: Column naming the template for each row, if you did the
             assignment yourself (mutually exclusive with ``seed``).
-        assignments_path: Write the assignment table (CSV) here.
+        assignments_path: The assignment table (CSV), with its design record
+            next to it (see :func:`design_path`). If it exists, its arms are
+            kept: its seed, arms, weights and strata must match this run's,
+            and units not in it are randomized as a new block and added. It is
+            written once validation has passed, on dry runs too.
+        variants_from: Take each row's arm from this assignment table instead
+            of randomizing, as for a reminder to an experiment's arms. The
+            table is only read. Every row must be in it.
+        variant_map: With ``variants_from``, the template each arm of the table
+            gets in this run, e.g. ``{"control": "reminder_a", "personal":
+            "reminder_b"}``; ``""`` sends that arm nothing. It must name every
+            arm of the table. Without it, each arm must be a template's name.
         exclude: Addresses to skip (e.g. people who already responded and
             people who opted out): a ``.txt``/``.csv``/``.json`` file, a
             DataFrame, or a list of them, of addresses or of records. Every
@@ -376,6 +391,8 @@ def mail_merge(
         weights=weights,
         variant_field=variant_field,
         assignments_path=assignments_path,
+        variants_from=variants_from,
+        variant_map=variant_map,
     )
     records = load_recipients(recipients)
     if resume and log_path is None:
@@ -514,6 +531,8 @@ def mail_merge(
         weights=weights,
         variant_field=variant_field,
         assignments_path=assignments_path,
+        variants_from=variants_from,
+        variant_map=variant_map,
     )
     if resume and log_path is not None:
         arms.issues += _arm_changes(records, arms.labels, state.latest_delivered, to_field)
@@ -524,6 +543,7 @@ def mail_merge(
         logger.warning("%s", issue)
     report.issues += arms.issues
     report.assignments = arms.assignments
+    labelled = len(tpls) > 1 or seed is not None or variant_field is not None or variants_from is not None
 
     rows: list[_Planned] = []
     row_keys = _row_keys(records)
@@ -705,7 +725,7 @@ def mail_merge(
         if log is not None:
             log.close()
         for p in planned:
-            result = Result(p.to, "skipped", _label(p, tpls), detail=p.reason or LIMITED)
+            result = Result(p.to, "skipped", _label(p, labelled), detail=p.reason or LIMITED)
             report.results.append(result)
             if progress is not None:
                 progress(result)
@@ -732,6 +752,8 @@ def mail_merge(
                 "strata": strata,
                 "weights": weights,
                 "variant_field": variant_field,
+                "variants_from": None if variants_from is None else str(variants_from),
+                "variant_map": None if variant_map is None else dict(variant_map),
                 "limit": limit,
                 "daily_limit": daily_limit,
                 "resume": resume,
@@ -766,7 +788,7 @@ def mail_merge(
         for planned_row in planned:
             _check_stop(should_stop, report, planned)
             to, envelope = planned_row.to, planned_row.envelope
-            variant_label = _label(planned_row, tpls)
+            variant_label = _label(planned_row, labelled)
             stop: FatalSendError | None = None
             row_fields = {
                 "run_id": run_id,
@@ -1377,9 +1399,9 @@ def _message_of(p: _Planned) -> EmailMessage:
     return p.message
 
 
-def _label(p: _Planned, tpls: Mapping[str, Template]) -> str | None:
-    """The variant shown in results and the log: the template name when there are several."""
-    return p.variant if len(tpls) > 1 else None
+def _label(p: _Planned, labelled: bool) -> str | None:
+    """The variant shown in results and the log: the row's template in an experiment or with several templates."""
+    return p.variant if labelled else None
 
 
 def _arm_changes(
