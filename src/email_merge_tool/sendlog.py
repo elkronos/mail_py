@@ -8,12 +8,18 @@ Addresses with a ``"bounced"`` entry, which the server refused for good, are
 skipped too unless the run asks to retry them. A run refuses to reuse a log
 that already records sent messages unless it resumes.
 
-Each line is flushed and ``fsync``-ed immediately after the server answers.
-A message is logged ``"uncertain"`` when the connection drops after its data
-was sent, because the server may have accepted it; it is not retried. A run
-holds a lock on the log while it sends, so two runs cannot use one log at the
-same time. One duplicate window remains: a crash between the server accepting
-a message and the log line reaching disk.
+With a send log and resume, and one run per log at a time (a run holds a
+lock on its log while it sends), nobody in ``To`` is sent the same mailing
+twice by this tool. Each message is recorded on disk as being sent (a
+``"sending"`` record, ``fsync``-ed) before it goes out, and its outcome
+follows once the server answers, so after a crash, a kill or a power loss
+resume treats a message without an outcome as ``"uncertain"`` and skips it.
+A message is also logged ``"uncertain"`` when the connection drops after its
+data was sent, because the server may have accepted it. The limits: an
+uncertain message may not have arrived; the ``Cc`` and ``Bcc`` of a row whose
+``To`` failed get the message again when resume retries the row (the preview
+warns); and runs without a log or with another log file, and one person on
+two addresses, are not covered.
 """
 
 from __future__ import annotations

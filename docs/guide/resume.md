@@ -20,18 +20,20 @@ the server, and the options (`seed`, `strata`, `weights`, `limit`, `resume`
 and the like); never a password or the command line. `run_end` counts the
 results by status and the skipped rows by reason, and says what stopped the
 run, if anything. On resume, the preview warns when a template differs from
-the one the last run used. Skipped rows get no line of their own; `run_end` counts
-them. When a resume finds nothing left to send, it doesn't connect to the
-server or write to the log, and the command line says `Nothing to send` with
-the reasons, before asking for a password. Lines are flushed and `fsync`-ed as they are written, so
-the log survives a crash or power loss. Dry runs don't write to the log.
+the one the last run used.
+
+Skipped rows get no line of their own; `run_end` counts them. When a resume
+finds nothing left to send, it doesn't connect to the server or write to the
+log, and the command line says `Nothing to send` with the reasons, before
+asking for a password. Dry runs don't write to the log.
 
 Before each message goes out, the log gets a `sending` line (`"type":
-"sending"`, with `to`, `variant` and `message_id`), and the line above follows
-once the server has answered. If the run is killed or the machine loses power
-in between, the `sending` line has no outcome, and the message may have
-arrived: resume skips that address ("may have been sent when an earlier run
-stopped") and logs it as `uncertain`. Readers that look only at lines with a
+"sending"`, with `to`, `variant` and `message_id`), and the outcome line
+follows once the server has answered. Every line is `fsync`-ed as it is
+written. If the run is killed or the machine loses power in between, the
+`sending` line has no outcome, and the message may have arrived: resume
+skips that address ("may have been sent when an earlier run stopped") and
+logs it as `uncertain`. Readers that look only at lines with a
 `status` (or without a `type`) see the same records as before. Each message
 costs two writes to disk, which only shows on a fast local relay with
 `--rate 0`.
@@ -114,9 +116,21 @@ the same rule, and those that no longer qualify, such as `5.1.90`, are tried
 again, with a warning in the preview. Bounces reported
 later by email (after the server accepted the message) never reach the log.
 
-The only remaining duplicate risk is a crash in the instant after the server
-accepts a message and before its log line is written. That's at most one
-message per crash.
+### What resume guarantees
+
+With a send log and `--resume`, and one run per log at a time (the lock sees
+to that), nobody in `To` is sent the same mailing twice by this tool. Each
+message is recorded on disk as being sent before it goes out, so after a
+crash, a `kill -9` or a power loss, resume treats it as `uncertain` and skips
+it. The limits:
+
+- An `uncertain` message may not have arrived. Check those recipients
+  yourself, for example in your provider's Sent folder.
+- When the server refuses a row's `To` but takes its `Cc` or `Bcc`, resume
+  sends the row again, so the `Cc` and `Bcc` get a second copy. The preview
+  warns before it happens.
+- Runs without a log (`--no-log`), runs with another log file, and one person
+  on two addresses are not covered.
 
 ## Limits (daily quotas)
 

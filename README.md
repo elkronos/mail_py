@@ -14,7 +14,7 @@ you resume it, and supports randomized message experiments.
 
 - **Dry run by default.** Preview messages, or save them as `.eml` files, before sending.
 - **Preflight validation** of every row, placeholder and attachment, with "did you mean" hints. Nothing is sent if anything is wrong.
-- **Crash-safe resume.** An address-keyed send log lets `--resume` skip everyone already sent to, and a repeated send without `--resume` is refused.
+- **Resume without duplicates.** Each message is recorded in a send log before it goes out, so after a crash, a kill or a power loss `--resume` skips everyone who may already have it, and a repeated send without `--resume` is refused.
 - **Randomized experiments.** Reproducible, stratified assignment of message variants, with an exported assignment table.
 - **Reminder waves** that skip people who already responded.
 - **Safe by default.** HTML-escaped values, header-injection blocking, verified TLS, and no passwords on the command line.
