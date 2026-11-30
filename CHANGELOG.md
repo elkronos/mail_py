@@ -50,6 +50,7 @@
 - A subject containing text that looks like an RFC 2047 encoded word, such as `Use =?utf-8?q?x?= in your filter`, is shown as written. Mail clients used to decode it and show `Use x in your filter`.
 - Placeholder values in `list_unsubscribe` are percent-encoded, so `ann+news@example.org` no longer reaches the unsubscribe page as `ann news@example.org`, and a value such as `1>, <mailto:attacker@example.org>` can no longer add a URI to the header. A placeholder right after `<` or `<mailto:` still holds a whole URL or address, and a row whose value adds a URI fails validation.
 - A display-name placeholder in an address header can no longer add recipients. With `Cc: {advisor_name} <{advisor_email}>`, a name such as `spam1@evil.example, spam2@evil.example,` used to send the message to those addresses too; values are now quoted or escaped for where they stand, and each entry must give exactly one address. A name with a comma, such as `Lee, Ann`, now works in `From`, and quotes in a name are kept.
+- A vertical tab, form feed or other line separator in a template's header block no longer starts a new header: `Subject: Hi\x0bReply-To: evil@x.org` used to set `Reply-To`. Lines end at a line feed only, and the character is refused in the header value. A file starting with two byte-order marks keeps its header block, and a header continued on an indented line gets an error that says to put each header on one line.
 
 ### Changed
 - Attachments with an extension outside the tool's table, such as `.c` or `.py`, are sent as `application/octet-stream`. Their type used to come from Python's own table, which differs between Python releases. The table gains `.js`, `.css`, `.yaml`, `.toml`, fonts, and more audio and video types.
@@ -70,6 +71,7 @@
 - The `dev` extra pins ruff and adds mypy. CI type-checks the package and the examples with `mypy --strict` and fails below 90% branch coverage.
 - CI runs on Python 3.15, and on Windows and macOS with the oldest and newest supported versions.
 - `list_unsubscribe` (`--list-unsubscribe`) accepts only `https:` and `http:` links with a host name and `mailto:` addresses, each in angle brackets. A template value without angle brackets fails validation once, with a hint to write `<https://...>`, instead of once per row. A value that is one placeholder holding a whole bracketed header (`"{unsub}"` with `<https://...>` in the cell) no longer works; write `<{unsub_url}>` with the bare URL in the cell. One-click unsubscribe checks for an `https:` link by its scheme.
+- `load_template(path, subject=...)` reads a header block only if it has a `Subject:` line, so a letter that starts with `Cc: Dean Lee <dean@example.org>` is sent as written instead of copying the dean. A file whose header block sets other headers but no `Subject` now has those lines in the body; add a `Subject:` line, or leave out `subject=`. Validation warns when a body starts with a line that looks like a header.
 
 ### Removed
 - `tests/test_merge.py`, the 0.1 test file that could not be imported, and the settings that skipped it.

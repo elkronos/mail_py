@@ -21,9 +21,14 @@ Dear {first_name},
   which would otherwise silently become body text, and the error suggests the
   header you probably meant.
 - The header block is only recognized if the **first line** is one of those
-  headers, so a body starting with `Note: ...` is safe.
+  headers and, when `subject=` is passed to `load_template`, the block has a
+  `Subject:` line. A body starting with `Note: ...`, or a letter starting with
+  `Cc: Dean Lee` loaded with `subject=`, stays body text, and validation warns
+  about a body whose first line looks like a header.
+- Each header is one line. A line starting with a space or tab is an error,
+  and a vertical tab or form feed inside a header value is refused.
 - `Subject` is required, either in the file or via `load_template(..., subject=...)`.
-- Files are read as UTF-8, and a byte-order mark is ignored.
+- Files are read as UTF-8, and byte-order marks at the start are ignored.
 - Files ending in `.html` or `.htm` are HTML bodies. Everything else is plain text.
 - `To` always comes from the data (the `email` column, or `--to-field`).
 - `From` in the template replaces `sender=` (`--from`), and validation warns

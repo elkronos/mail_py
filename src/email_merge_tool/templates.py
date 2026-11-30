@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import difflib
 import html
+import itertools
 import re
 import unicodedata
 import urllib.parse
@@ -539,12 +540,27 @@ class Template:
         * a placeholder inside a web link (``https://x.org/?e={email}``) whose
           value in some record has a character that changes the link, such as
           ``+``, ``&``, ``#`` or a space: a warning suggesting ``{email!url}``.
+        * a body whose first line looks like a header (``Cc: ...``), which is
+          sent as text.
 
         Returns:
             :class:`Issue` objects with ``where`` set to ``template 'NAME'``.
         """
         where = f"template {self.name!r}"
         issues: list[Issue] = []
+        for kind, body in (("text", self.text), ("HTML", self.html)):
+            first = next((line.strip() for line in (body or "").split("\n") if line.strip()), "")
+            if ":" in first and _is_header_name(first.split(":", 1)[0]):
+                issues.append(
+                    Issue(
+                        None,
+                        "warning",
+                        f"the {kind} body starts with {first[:60]!r}, which is sent as text, not as a header; "
+                        "headers go in the header block at the top of the template file, which needs a Subject: "
+                        "line when load_template is given subject=",
+                        where=where,
+                    )
+                )
         if records:
             for name in sorted(_link_fields(self.text) | _link_fields(self.html)):
                 unsafe = [
@@ -604,23 +620,37 @@ def _rebuild_template(cls: type[Template], fields: dict[str, Any], headers: dict
     return cls(headers=headers, **fields)
 
 
-def _split_header_block(raw: str, source: str) -> tuple[dict[str, str], str]:
+def _split_header_block(raw: str, source: str, *, subject_given: bool = False) -> tuple[dict[str, str], str]:
     """Split an optional leading ``Header: value`` block from the body.
 
     A header block is recognised only when the first line starts with one of
     :data:`ALLOWED_HEADERS` or an ``X-`` header, so a body that begins with
-    "Note: ..." is not misread. Inside a header block every line must be a
-    header a template may set, which turns typos such as ``Subjcet:`` into
-    clear errors instead of silent body text.
+    "Note: ..." is not misread. With ``subject_given`` (``load_template(...,
+    subject=...)``) the block must also have a ``Subject:`` line, so a letter
+    that starts with "Cc: Dean Lee" stays body text. Inside a header block
+    every line must be a header a template may set, which turns typos such as
+    ``Subjcet:`` into clear errors instead of silent body text.
+
+    Lines end at a line feed only, so a vertical tab or form feed stays inside
+    its header value, where the header checks refuse it.
     """
-    lines = raw.splitlines(keepends=True)
+    raw = raw.lstrip("\ufeff")
+    lines = [line for line in re.split(r"(?<=\n)", raw) if line]
     first = lines[0].split(":", 1)[0] if lines and ":" in lines[0] else ""
     if not first or not _is_header_name(first):
         return {}, raw
+    if subject_given:
+        block = itertools.takewhile(str.strip, lines)
+        if not any(line.split(":", 1)[0].strip().lower() == "subject" for line in block):
+            return {}, raw
     headers: dict[str, str] = {}
     for index, line in enumerate(lines):
         if not line.strip():
             return headers, "".join(lines[index + 1 :])
+        if line[0] in " \t":
+            raise TemplateError(
+                f"{source}, line {index + 1}: headers cannot continue on the next line; put each header on one line"
+            )
         key, sep, value = line.partition(":")
         if not sep:
             raise TemplateError(
@@ -660,12 +690,14 @@ def load_template(
     Args:
         path: Template file (UTF-8).
         html_path: Optional HTML body to send alongside the text body.
-        subject: Subject to use if the file has no ``Subject:`` header.
+        subject: Subject to use if the file has no ``Subject:`` header. A
+            header block at the top of the file is then read only if it has a
+            ``Subject:`` line; otherwise the whole file is the body.
         name: Template label; defaults to the file name without extension.
     """
     path = Path(path)
     raw = _read(path)
-    headers, body = _split_header_block(raw, str(path))
+    headers, body = _split_header_block(raw, str(path), subject_given=subject is not None)
     subj = headers.pop("Subject", None) or subject
     if not subj:
         raise TemplateError(f"{path}: no subject; add a 'Subject:' line at the top or pass subject=")

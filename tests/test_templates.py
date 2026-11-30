@@ -261,3 +261,44 @@ def test_display_name_values_are_quoted_in_address_headers():
         header("Cc", "Adv <{a}>", a="x@example.org>, <evil@evil.org")
     with pytest.raises(TemplateError, match="invalid address in Cc: '{user}@example.org' gives"):
         header("Cc", "{user}@example.org", user="a@evil.org, b")
+
+
+def test_header_block_needs_a_subject_line_when_subject_is_given(tmp_path):
+    letter = "Cc: Dean Lee <dean@example.org>\n\nDear {first_name},\nhi\n"
+    path = tmp_path / "letter.txt"
+    path.write_text(letter, encoding="utf-8")
+    t = load_template(path, subject="Update")
+    assert dict(t.headers) == {} and t.text == letter
+    assert [str(i) for i in t.lint()] == [
+        "warning: template 'letter': the text body starts with 'Cc: Dean Lee <dean@example.org>', which is sent as "
+        "text, not as a header; headers go in the header block at the top of the template file, which needs a "
+        "Subject: line when load_template is given subject="
+    ]
+    with pytest.raises(TemplateError, match="no subject"):
+        load_template(path)
+    path.write_text("Subject: Hi\nCc: dean@example.org\n\nbody\n", encoding="utf-8")
+    t = load_template(path, subject="Other")
+    assert (t.subject, dict(t.headers), t.text) == ("Hi", {"Cc": "dean@example.org"}, "body\n")
+    assert t.lint() == []
+
+
+def test_vertical_tab_in_header_block_is_refused(tmp_path):
+    path = tmp_path / "t.txt"
+    path.write_text("Subject: Hi\x0bReply-To: evil@x.org\n\nbody\n", encoding="utf-8")
+    with pytest.raises(TemplateError, match="U\\+000B"):
+        load_template(path)
+
+
+def test_double_bom_before_header_block(tmp_path):
+    path = tmp_path / "t.txt"
+    path.write_text("\ufeff\ufeffSubject: Hi\nX-Campaign: spring\n\nbody\n", encoding="utf-8")
+    for subject in (None, "Other"):
+        t = load_template(path, subject=subject)
+        assert (t.subject, dict(t.headers), t.text) == ("Hi", {"X-Campaign": "spring"}, "body\n")
+
+
+def test_folded_header_line_has_a_clear_error(tmp_path):
+    path = tmp_path / "t.txt"
+    path.write_text("Subject: Hi\n  there\n\nbody\n", encoding="utf-8")
+    with pytest.raises(TemplateError, match="line 2: headers cannot continue on the next line"):
+        load_template(path)
