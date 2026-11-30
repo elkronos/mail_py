@@ -232,6 +232,8 @@ def test_strata_spelling_warning():
         ((CONTROL,), {"variants_from": "t.csv", "variant_field": "x"}, r"leave out variant_field"),
         ((CONTROL,), {"variants_from": "t.csv", "strata": "dept"}, r"the arms come from that table"),
         ((CONTROL,), {"cluster_field": "team"}, r"cluster_field \(--cluster-field\) only apply"),
+        ((CONTROL,), {"holdout_weight": 1}, r"holdout_weight \(--holdout-weight\) only apply"),
+        ((CONTROL,), {"seed": 1, "holdout_weight": "0"}, r"holdout_weight \(--holdout-weight\) must be a positive"),
     ],
 )
 def test_options_without_effect_raise(templates, options, error):
@@ -461,3 +463,74 @@ def test_cluster_members_share_an_arm_and_new_members_join_it(tmp_path):
         run([*others, dict(joining, email="t0x@example.org", dept="chem")], path, cluster_field="team")
     with pytest.raises(DataError, match="was made with cluster_field 'team' and this run has None"):
         run(team_rows(6), path)
+
+
+def test_holdout_is_recorded_and_never_sent(tmp_path, fake_smtp):
+    path, log = tmp_path / "assignments.csv", tmp_path / "log.jsonl"
+    rows = panel(12)
+    held = [
+        a.address for a in run(rows, None, templates=(CONTROL,), holdout_weight=1).assignments if a.variant == "holdout"
+    ]
+    assert len(held) == 6
+    report = run(
+        rows,
+        path,
+        templates=(CONTROL,),
+        holdout_weight=1,
+        limit=6,
+        exclude=[held[0]],
+        log_path=log,
+        dry_run=False,
+        transport=gmail(),
+    )
+    sent = {m["To"] for m in fake_smtp.instances[0].sent}
+    assert sent == {r["email"] for r in rows} - set(held)  # the limit counts the six template rows only
+    for r in report.results:
+        if r.to in held:  # the holdout comes before the exclusion list
+            assert (r.status, r.detail, r.variant) == ("skipped", "holdout: the no-contact arm", "holdout")
+        else:
+            assert (r.status, r.variant) == ("sent", "control")
+    records = log_records(log)
+    assert not any(r.get("to") in held for r in records)
+    (end,) = [r for r in records if r.get("type") == "run_end"]
+    assert end["skipped"] == {"holdout: the no-contact arm": 6}
+    assert statuses(path) == {r["email"]: "holdout" if r["email"] in held else "sent" for r in rows}
+    record = json.loads(design_path(path).read_text(encoding="utf-8"))
+    assert record["arms"] == ["control", "holdout"] and record["weights"] == ["1", "1"]
+    assert list(record["templates"]) == ["control"]
+
+
+def test_holdout_with_weights_and_a_reminder(tmp_path):
+    path = tmp_path / "assignments.csv"
+    report = run(panel(12), path, holdout_weight="1/2", weights=[1, 1])
+    for stratum, arm, n in report.balance():  # 6 per stratum at 1:1:1/2 is 2.4, 2.4 and 1.2
+        assert n in ((1, 2) if arm == "holdout" else (2, 3)), (stratum, arm, n)
+    first = arms(path)
+    winner = Template(subject="Winner", text="The winning text.", name="winner")
+    mapping = {"control": "", "personal": "", "holdout": "winner"}
+    report = mail_merge([winner], panel(12), sender=SENDER, variants_from=path, variant_map=mapping)
+    assert {r.to for r in report.results if r.status == "dry_run"} == {a for a, v in first.items() if v == "holdout"}
+    report = mail_merge([CONTROL, PERSONAL], panel(12), sender=SENDER, variants_from=path)
+    assert {r.to for r in report.results if r.detail == "holdout: the no-contact arm"} == {
+        a for a, v in first.items() if v == "holdout"
+    }
+
+
+def test_holdout_name_reserved():
+    named = Template(subject="x", text="x", name="holdout")
+    with pytest.raises(ValueError, match="a template is named 'holdout'"):
+        mail_merge([CONTROL, named], panel(4), sender=SENDER, seed=1, holdout_weight=1)
+
+
+def test_skip_details_put_the_arm_before_the_log(tmp_path):
+    path, log = tmp_path / "assignments.csv", tmp_path / "log.jsonl"
+    run(panel(6), path)
+    control = sorted(a for a, v in arms(path).items() if v == "control")
+    sent = {"to": control[0], "status": "sent", "variant": "remind_a", "message_id": "<1@example.org>"}
+    log.write_text(json.dumps(sent) + "\n", encoding="utf-8")
+    mapping = {"control": "", "personal": "remind_b"}
+    report = mail_merge(
+        [REMIND_B], panel(6), sender=SENDER, variants_from=path, variant_map=mapping, log_path=log, resume=True
+    )
+    (first,) = [r for r in report.results if r.to == control[0]]
+    assert first.detail == "arm 'control' is not sent in this run (variant_map)"

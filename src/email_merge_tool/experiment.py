@@ -56,6 +56,7 @@ logger = logging.getLogger(__name__)
 
 __all__ = [
     "ALGORITHM",
+    "HOLDOUT",
     "RESERVED_COLUMNS",
     "Assignment",
     "assign_variants",
@@ -69,6 +70,13 @@ __all__ = [
 ALGORITHM = "assign-v2"
 
 Weight = int | float | str | Fraction | Decimal
+
+#: The name of the no-contact arm that ``holdout_weight`` adds: its people are
+#: assigned and recorded, and never sent anything.
+HOLDOUT = "holdout"
+
+#: The skip detail of a holdout row.
+HOLDOUT_DETAIL = "holdout: the no-contact arm"
 
 
 @dataclass(frozen=True)
@@ -362,11 +370,12 @@ def assign_variants(
 #: Column names of the assignment table; a strata column may not use one.
 RESERVED_COLUMNS = ("address", "address_key", "id", "cluster", "variant", "seed", "block", "status")
 
-#: Table statuses. ``not_sent`` is where every participant starts; the others
+#: Table statuses. ``not_sent`` is where every participant starts (``holdout``
+#: for the holdout arm, which never changes); the others
 #: record what real sends did: ``sent`` and ``uncertain`` (the message may
 #: have arrived) are final, ``failed``, ``bounced`` and ``excluded`` (skipped by
 #: an exclusion list) change with a later run.
-TABLE_STATUSES = ("not_sent", "sent", "uncertain", "failed", "bounced", "excluded")
+TABLE_STATUSES = ("not_sent", "holdout", "sent", "uncertain", "failed", "bounced", "excluded")
 
 
 def design_path(path: str | Path) -> Path:
@@ -516,7 +525,7 @@ def _as_table(
             if row.variant != a.variant:
                 raise ValueError(f"{key} {row_key!r} is assigned both {row.variant!r} and {a.variant!r}")
             continue
-        status = (statuses or {}).get(row_key, "not_sent")
+        status = (statuses or {}).get(row_key, HOLDOUT if a.variant == HOLDOUT else "not_sent")
         rows[row_key] = _Row(row_key, a.variant, a.stratum, seed_text, a.cluster, a.block, status)
     clustered = any(a.cluster is not None for a in assignments)
     return _Table(path, key, clustered, list(strata), rows, {}, excel_safe)
@@ -748,6 +757,8 @@ def _check_options(
     exclude_before_assignment: bool = False,
     exclude: object = None,
     cluster_field: str | None = None,
+    holdout_weight: Weight | None = None,
+    template_names: Sequence[str] = (),
 ) -> None:
     """Refuse experiment options that contradict each other or that the chosen design would ignore.
 
@@ -778,6 +789,7 @@ def _check_options(
         for name, given in (
             ("strata (--strata)", bool(strata)),
             ("weights (--weights)", weights is not None),
+            ("holdout_weight (--holdout-weight)", holdout_weight is not None),
             ("assignments_path (--assignments)", assignments_path is not None),
             ("cluster_field (--cluster-field)", cluster_field is not None),
             ("exclude_before_assignment (--exclude-before-assignment)", exclude_before_assignment),
@@ -800,10 +812,23 @@ def _check_options(
             "out of the assignment, and exclude was not given"
         )
     _seed_text(seed)
-    if template_count < 2:
+    if template_count < 2 and holdout_weight is None:
         raise ValueError(
-            "seed (--seed) randomizes between several templates, and one was given: add a template, or drop seed"
+            "seed (--seed) randomizes between several templates, and one was given: add a template or "
+            "holdout_weight (--holdout-weight), or drop seed"
         )
+    if holdout_weight is not None:
+        try:
+            _weights([holdout_weight], 1)
+        except ValueError:
+            raise ValueError(
+                f"holdout_weight (--holdout-weight) must be a positive number, got {holdout_weight!r}"
+            ) from None
+        if HOLDOUT in template_names:
+            raise ValueError(
+                f"a template is named {HOLDOUT!r}, the name of the arm holdout_weight (--holdout-weight) adds; "
+                "rename the template"
+            )
     if weights is not None and not isinstance(weights, (str, bytes)) and len(weights) != template_count:
         raise ValueError(
             f"weights (--weights) has {len(weights)} value(s) for {template_count} templates; "
@@ -842,6 +867,7 @@ def _plan_arms(
     exclude_before_assignment: bool = False,
     id_field: str | None = None,
     cluster_field: str | None = None,
+    holdout_weight: Weight | None = None,
 ) -> _ArmPlan:
     """Decide each record's arm for ``mail_merge``: random (``seed``), from a column, from a table, or the one template.
 
@@ -869,6 +895,7 @@ def _plan_arms(
             excluded=excluded if exclude_before_assignment else None,
             id_field=id_field,
             cluster_field=cluster_field,
+            holdout_weight=holdout_weight,
         )
     elif variants_from is not None:
         _table_arms(
@@ -1007,10 +1034,14 @@ def _random_arms(
     excluded: Collection[str] | None,
     id_field: str | None,
     cluster_field: str | None,
+    holdout_weight: Weight | None,
 ) -> None:
     seed_text = _seed_text(seed)
     arms = list(tpls)
     fractions = _weights(weights, len(arms), "template")
+    if holdout_weight is not None:
+        arms.append(HOLDOUT)
+        fractions += _weights([holdout_weight], 1)
     strata_cols = _columns(strata)
     _check_strata_names(strata_cols)
     units = _units(records, to_field=to_field, strata=strata_cols, id_field=id_field, cluster_field=cluster_field)
@@ -1109,6 +1140,8 @@ def _random_arms(
         made[index] = assignment
         plan.assignments.append(assignment)
         plan.arms[index] = plan.labels[index] = assignment.variant
+        if assignment.variant == HOLDOUT:
+            plan.reasons[index] = HOLDOUT_DETAIL
     if path is None:
         return
     earlier: object = []
@@ -1130,6 +1163,8 @@ def _random_arms(
             table.rows[key] = _Row(
                 key, assignment.variant, assignment.stratum, seed_text, assignment.cluster, assignment.block
             )
+            if assignment.variant == HOLDOUT:
+                table.rows[key].status = HOLDOUT
     table.design["blocks"] = _blocks(table, earlier if isinstance(earlier, list) else [])
     for entry in table.design["blocks"]:
         if entry["block"] in legacy:
@@ -1189,7 +1224,7 @@ def _table_arms(
     else:
         mapping = {arm: arm for arm in arms}
         for arm in arms:
-            if arm not in tpls:
+            if arm not in tpls and arm != HOLDOUT:
                 raise ValueError(
                     f"arm {arm!r} of {path} is not one of the templates {sorted(tpls)}; pass variant_map "
                     "(--variant-map) to say which template each arm gets"
@@ -1203,7 +1238,10 @@ def _table_arms(
             plan.issues.append(Issue(index + 1, "error", f"{who} is not in the assignment table {path}"))
             continue
         target = mapping[row.variant]
-        if target:
+        if target == HOLDOUT and target not in tpls:
+            plan.arms[index] = plan.labels[index] = HOLDOUT
+            plan.reasons[index] = HOLDOUT_DETAIL
+        elif target:
             plan.arms[index] = plan.labels[index] = target
         else:
             plan.reasons[index] = f"arm {row.variant!r} is not sent in this run (variant_map)"

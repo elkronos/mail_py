@@ -34,7 +34,7 @@ from .data import (
     load_recipients,
     normalize_address,
 )
-from .experiment import Assignment, _check_options, _plan_arms, _record_status, _save
+from .experiment import HOLDOUT, Assignment, _check_options, _plan_arms, _record_status, _save
 from .message import _unsubscribe_uris, attachment_name, build_message, stamp_date, wire_bytes
 from .sendlog import SendLog, _LogState, _scan
 from .templates import (
@@ -218,7 +218,7 @@ def mail_merge(
     to_field: str = "email",
     seed: int | str | None = None,
     strata: str | Sequence[str] | None = None,
-    weights: Sequence[float] | None = None,
+    weights: Sequence[float | str] | None = None,
     variant_field: str | None = None,
     assignments_path: str | Path | None = None,
     variants_from: str | Path | None = None,
@@ -226,6 +226,7 @@ def mail_merge(
     exclude_before_assignment: bool = False,
     cluster_field: str | None = None,
     id_field: str | None = None,
+    holdout_weight: float | str | None = None,
     exclude: object = None,
     log_path: str | Path | None = None,
     resume: bool = False,
@@ -311,6 +312,12 @@ def mail_merge(
             instead of the address (rows with one id get one arm), and the
             table holds ids instead of addresses. In every run the id is in
             each log record and in :attr:`Result.id`.
+        holdout_weight: With ``seed``, add a no-contact arm named
+            ``"holdout"`` with this weight next to the templates' (``1`` for
+            an equal share). Its people are validated, assigned and recorded
+            in the table, and are never sent anything: they are skipped with
+            "holdout: the no-contact arm" and do not count toward ``limit``.
+            With it, ``seed`` works with a single template.
         exclude: Addresses to skip (e.g. people who already responded and
             people who opted out): a ``.txt``/``.csv``/``.json`` file, a
             DataFrame, or a list of them, of addresses or of records. Every
@@ -419,6 +426,8 @@ def mail_merge(
         exclude_before_assignment=exclude_before_assignment,
         exclude=exclude,
         cluster_field=cluster_field,
+        holdout_weight=holdout_weight,
+        template_names=list(tpls),
     )
     records = load_recipients(recipients)
     if resume and log_path is None:
@@ -589,6 +598,7 @@ def mail_merge(
         exclude_before_assignment=exclude_before_assignment,
         id_field=id_field,
         cluster_field=cluster_field,
+        holdout_weight=holdout_weight,
     )
     labelled = len(tpls) > 1 or seed is not None or variant_field is not None or variants_from is not None
     if resume and log_path is not None and labelled:  # with one plain template, a renamed file is no new arm
@@ -607,7 +617,7 @@ def mail_merge(
     for index, (p, variant) in enumerate(zip(rows, arms.arms, strict=True)):
         row, record = p.row, p.record
         if p.reason is not None or variant not in tpls:  # no message for this row in this run: not rendered
-            rows[index] = p._replace(variant=variant, reason=p.reason or arms.reasons[index])
+            rows[index] = p._replace(variant=variant, reason=_arm_reason(p.reason, arms.reasons[index], variant))
             continue
         try:
             rendered = tpls[variant].render(record, to_field=to_field)
@@ -801,6 +811,7 @@ def mail_merge(
                 "exclude_before_assignment": exclude_before_assignment,
                 "cluster_field": cluster_field,
                 "id_field": id_field,
+                "holdout_weight": None if holdout_weight is None else str(holdout_weight),
                 "limit": limit,
                 "daily_limit": daily_limit,
                 "resume": resume,
@@ -1393,7 +1404,9 @@ def _plan(
     for p in rows:
         reason = None
         logged = already.get(p.key)
-        if p.key in skip:
+        if p.reason is not None and p.variant == HOLDOUT:  # the holdout comes first: never contacted
+            reason = p.reason
+        elif p.key in skip:
             reason = f"excluded ({skip[p.key]})"
         elif p.reason is not None:  # set when the row was planned, as for an arm not sent in this run
             reason = p.reason
@@ -1458,6 +1471,19 @@ def _message_of(p: _Planned) -> EmailMessage:
 def _label(p: _Planned) -> str | None:
     """The variant shown in results and the log: the name of the row's template, or None for a row without one."""
     return p.variant
+
+
+def _arm_reason(planned: str | None, arm: str | None, variant: str | None) -> str | None:
+    """The skip detail of a row for which planning and the experiment may both give one.
+
+    The holdout comes first, then the exclusion lists, then an arm this run
+    does not send (variant_map), then what the log says (sent, bounced).
+    """
+    if arm is None:
+        return planned
+    if planned is None or variant == HOLDOUT or planned in (ALREADY, ORPHANED, BOUNCED):
+        return arm
+    return planned
 
 
 def _arm_changes(

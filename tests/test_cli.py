@@ -476,3 +476,13 @@ def test_cli_cluster_and_id_fields(files, capsys):
     assert code == 0 and "Assignment: b=4, invite=4" in capsys.readouterr().out
     code = main([*args, "--from", "t@example.org", "--seed", "3", "--id-field", "pid", "--assignments", str(table)])
     assert code == 0 and table.read_text(encoding="utf-8").startswith("id,variant,seed,block,status")
+
+
+def test_cli_holdout_weight(files, capsys):
+    rows = "".join(f"p{i}@example.org,P{i}\n" for i in range(6))
+    (files / "people.csv").write_text("email,first_name\n" + rows, encoding="utf-8")
+    args = ["-t", str(files / "invite.txt"), "-d", str(files / "people.csv"), "--from", "t@example.org"]
+    code = main([*args, "--seed", "1", "--holdout-weight", "1/2"])
+    out = capsys.readouterr().out
+    assert code == 0 and "Assignment: invite=4, holdout=2" in out
+    assert "Dry run: 4 message(s) ready, 2 skipped." in out

@@ -17,6 +17,7 @@ from typing import Any
 
 from . import __version__
 from .data import DataError
+from .experiment import HOLDOUT
 from .merge import MergeReport, Result, mail_merge
 from .sendlog import _scan
 from .templates import TemplateError, load_template
@@ -129,6 +130,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--assignments",
         metavar="FILE",
         help="assignment table (CSV); if FILE exists its arms are kept and new people are added as a new block",
+    )
+    g.add_argument(
+        "--holdout-weight",
+        metavar="W",
+        help="with --seed, add a no-contact arm 'holdout' with weight W next to the templates' (1 each by default)",
     )
     g.add_argument(
         "--cluster-field",
@@ -312,6 +318,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             exclude_before_assignment=args.exclude_before_assignment,
             cluster_field=args.cluster_field,
             id_field=args.id_field,
+            holdout_weight=args.holdout_weight,
             exclude=[Path(p) for p in args.exclude] if args.exclude else None,
             log_path=args.log,
             resume=args.resume,
@@ -335,7 +342,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             source = f"--variant-field {args.variant_field}"
         elif args.variants_from:
             source = f"--variants-from {args.variants_from}"
-        arms = [] if args.variants_from else [t.name for t in templates]
+        arms = [] if args.variants_from else [t.name for t in templates] + (["holdout"] if args.holdout_weight else [])
         for line in _assignment_lines(preview, arms, args.strata or [], source):
             print(line)
         if preview.skipped:
@@ -543,7 +550,7 @@ def _assignment_lines(
     counts: dict[str, int] = {}
     for a in report.assignments:
         counts[a.variant] = counts.get(a.variant, 0) + 1
-    names = sorted(set(arms) | set(counts))
+    names = sorted(set(arms) | set(counts), key=lambda name: (name == HOLDOUT, name))
     origin = f" (from {source})" if source else ""
     lines = ["Assignment: " + ", ".join(f"{n}={counts.get(n, 0)}" for n in names) + origin]
     by_stratum: dict[tuple[str, ...], dict[str, int]] = {}
