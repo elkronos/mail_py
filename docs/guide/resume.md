@@ -226,6 +226,11 @@ Skipped: 12 excluded (optouts.txt), 40 excluded (responded.csv)
 An address on several lists counts for the first one given. A list that is
 empty, or holds nobody in the recipient data, gets a warning naming it.
 
+Exclusion lists cover `Cc` and `Bcc` too: an excluded address is left out of
+a row's `Cc` or `Bcc` header and is not sent a copy, and a warning names the
+row. `--strict-exclude` makes it an error, for a mailing where a copy to an
+excluded person means the data is wrong.
+
 In Python, `exclude=` takes one source or a list of them: file paths,
 DataFrames, lists, addresses and records (dicts), as in
 `exclude=["optouts.txt", "responded.csv"]`. A string that ends in `.txt`,

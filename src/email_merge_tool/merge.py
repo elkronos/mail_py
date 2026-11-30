@@ -29,6 +29,7 @@ from .data import (
     _address_sources,
     _column_issues,
     _load_address_source,
+    _parse_address_list,
     _parse_mailbox,
     _parse_where,
     _row_issues,
@@ -237,6 +238,7 @@ def mail_merge(
     exclude_field: str | None = None,
     exclude_statuses: Collection[str] | None = None,
     include: object = None,
+    strict_exclude: bool = False,
     where: str | Sequence[str] | Callable[[Mapping[str, str]], object] | None = None,
     log_path: str | Path | None = None,
     resume: bool = False,
@@ -346,6 +348,10 @@ def mail_merge(
             addresses that bounced in another mailing. The default is
             ``sent`` and ``uncertain``. A message whose outcome was never
             logged counts as ``uncertain``.
+        strict_exclude: Make an excluded address in a row's ``Cc`` or
+            ``Bcc`` a validation error for that row. By default it is left
+            out of the header, and of the recipients, with a warning naming
+            the row.
         include: Send only to these addresses, as for a reminder to the
             people an earlier wave reached: the same kinds of sources as
             ``exclude``. A send log contributes the addresses it records as
@@ -594,8 +600,6 @@ def mail_merge(
         if allow_duplicates and left_out:
             plan_issues += _left_out_but_sent(rows, records, left_out, to_field)
     issues[:0] = [i for i in source_issues if i.severity == "error"]
-    if exclude is not None and not any(i.severity == "error" and i.where == "exclude list" for i in source_issues):
-        issues += _source_warnings(sources, keys, "exclude")
     issues += [i for i in source_issues if i.severity != "error"]
     issues[:0] = [i for i in log_issues if i.severity == "error"]
     issues += [i for i in log_issues if i.severity != "error"]
@@ -688,6 +692,7 @@ def mail_merge(
     report.filtered = len(records) - len(kept)
     ids = {kept[index] + 1: pid for index, pid in enumerate(arms.ids)}  # data row -> id_field value
 
+    copied: set[str] = set()  # excluded addresses found in a Cc or Bcc and left out
     large: list[tuple[int, int]] = []  # (row, size) of messages over LARGE_MESSAGE
     large_html: list[tuple[int, int]] = []  # (row, size) of HTML parts over LARGE_HTML
     row_warnings: list[Issue] = []
@@ -713,8 +718,16 @@ def mail_merge(
                     listed[name] = fixed
                 elif value and not _valid_address_list(value):
                     raise TemplateError(f"invalid address in {name}: {value!r}")
+            for name in ("Cc", "Bcc"):
+                if name in listed and skip:
+                    listed[name], dropped = _without_excluded(name, listed[name], skip, strict_exclude)
+                    for address, label in dropped:
+                        note = f"{name}: left out {address}, which is excluded ({label})"
+                        row_warnings.append(Issue(row, "warning", note))
+                        copied |= {normalize_address(address)}
             if any(listed[name] != rendered.headers[name] for name in listed):
-                rendered = dataclasses.replace(rendered, headers={**rendered.headers, **listed})
+                headers = {**rendered.headers, **listed}
+                rendered = dataclasses.replace(rendered, headers={k: v for k, v in headers.items() if v})
             unsub = _fill_list_unsubscribe(list_unsubscribe, record) if list_unsubscribe else None
             if unsub is not None:
                 _check_header_value("List-Unsubscribe", unsub)
@@ -743,6 +756,11 @@ def mail_merge(
                 one_click_unsubscribe=one_click_unsubscribe,
                 attachments=files,
             )
+            if skip:  # what the transport will send to, after the excluded Cc and Bcc were left out
+                reached = [a for a in _envelope(message)[1] if normalize_address(a) in skip]
+                if reached:
+                    label = skip[normalize_address(reached[0])]
+                    raise TemplateError(f"the message would reach {reached[0]}, which is excluded ({label})")
             size = _check_writable(message)
             if max_message_size and size > max_message_size:
                 raise TemplateError(_too_large(size, max_message_size, files))
@@ -783,6 +801,8 @@ def mail_merge(
             "unsubscribe link included"
         )
         row_warnings.insert(0, Issue(None, "warning", note, where="message size"))
+    if exclude is not None:  # after rendering, so a list that matches only a Cc or Bcc is not "unused"
+        row_warnings += _source_warnings(sources, keys | copied, "exclude")
     for issue in row_warnings:
         logger.warning("%s", issue)
     report.issues += row_warnings
@@ -910,6 +930,7 @@ def mail_merge(
                 "exclude_field": exclude_field,
                 "exclude_statuses": None if statuses is None else sorted(statuses),
                 "include_sources": list(waves) if include is not None else None,
+                "strict_exclude": strict_exclude,
                 "where": _where_text(where),
             },
             planned=len(now),
@@ -1195,6 +1216,32 @@ def _close(transport: Transport, report: MergeReport, finished: bool) -> None:
 
 def _exception_text(exc: BaseException) -> str:
     return f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
+
+
+def _without_excluded(
+    name: str, value: str, skip: Mapping[str, str], strict: bool
+) -> tuple[str, list[tuple[str, str]]]:
+    """A ``Cc`` or ``Bcc`` value without the addresses ``skip`` excludes, and ``(address, list)`` for each left out.
+
+    The value is ``""`` when nobody is left. With ``strict``, an excluded
+    address is a TemplateError instead.
+    """
+    addresses = _parse_address_list(value) or []
+    dropped = [(a.addr_spec, skip[a.addr_spec.lower()]) for a in addresses if a.addr_spec.lower() in skip]
+    if not dropped:
+        return value, []
+    if strict:
+        address, label = dropped[0]
+        raise TemplateError(
+            f"{name} holds {address}, which is excluded ({label}); remove it from the data, or drop "
+            "strict_exclude (--strict-exclude)"
+        )
+    kept = ", ".join(str(a) for a in addresses if a.addr_spec.lower() not in skip)
+    if kept:
+        _check_header_value(name, kept)
+        if _parse_address_list(kept) is None:
+            raise TemplateError(f"invalid address in {name} once the excluded addresses are left out: {kept!r}")
+    return kept, dropped
 
 
 def _log_statuses(statuses: Collection[str] | None, exclude: object) -> frozenset[str] | None:

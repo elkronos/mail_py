@@ -31,6 +31,7 @@ Without `--send`, the command validates everything, prints the first message
 | `--exclude FILE` | Addresses to skip: `.txt` (one per line), `.csv` or `.json`, or a `.jsonl` send log (its `sent` and `uncertain` addresses). Repeatable; every list applies, and the preview counts the rows each one skips. Every entry must be one valid address; see [reminder waves](guide/resume.md#reminder-waves). |
 | `--exclude-field COLUMN` | Address column of `--exclude` and `--only-sent-in` `.csv`/`.json` files. By default the column named like `--to-field` in any letter case, or a file's only column. |
 | `--exclude-status LIST` | The statuses an `--exclude` send log contributes, comma-separated: `sent`, `uncertain`, `failed`, `bounced` (default `sent,uncertain`). |
+| `--strict-exclude` | Make an excluded address in a row's `Cc` or `Bcc` an error. By default it is left out of the message, with a warning naming the row. |
 | `--where EXPR` | Send only to rows where `COLUMN=VALUE` (or `COLUMN!=VALUE`), ignoring letter case and surrounding spaces. Repeatable; every condition must hold. Rows left out get no result; see [choosing recipients](guide/data.md#choosing-recipients). |
 | `--only-sent-in LOG` | Send only to addresses LOG records as `sent` or `uncertain`, such as the people the first wave reached; other rows are skipped as `not in the earlier wave`. Repeatable. |
 | `--seed SEED` | Randomly assign templates, reproducibly. |

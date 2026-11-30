@@ -132,6 +132,11 @@ def build_parser() -> argparse.ArgumentParser:
         "(default: sent,uncertain)",
     )
     g.add_argument(
+        "--strict-exclude",
+        action="store_true",
+        help="make an excluded address in a Cc or Bcc an error (default: leave it out, with a warning)",
+    )
+    g.add_argument(
         "--where",
         action="append",
         metavar="EXPR",
@@ -364,6 +369,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             exclude_statuses=statuses,
             include=[Path(p) for p in args.only_sent_in] if args.only_sent_in else None,
             where=args.where,
+            strict_exclude=args.strict_exclude,
             log_path=args.log,
             resume=args.resume,
             retry_bounced=args.retry_bounced,

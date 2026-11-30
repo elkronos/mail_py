@@ -271,6 +271,10 @@ for issue in template.lint(load_recipients("subscribers.csv")):
   the data; the message lists the addresses separated by commas. A value with
   a part that is not an address fails its row, naming that part, and group
   syntax (`Team: a@example.org;`) is refused.
+- **Exclusion lists cover `Cc` and `Bcc`:** an address that `--exclude`
+  (`exclude=`) lists is left out of a row's `Cc` or `Bcc`, so it gets no copy,
+  and a warning names the row. With `--strict-exclude` (`strict_exclude=True`)
+  the row fails validation instead.
 - **Non-ASCII:** subjects, names and bodies in any language are encoded per
   RFC 2047 and RFC 6532, and verified by a round-trip test. See
   [how messages are encoded](#how-messages-are-encoded).

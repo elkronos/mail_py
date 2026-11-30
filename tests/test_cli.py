@@ -541,3 +541,13 @@ def test_bad_where_syntax_exits_2(files, capsys):
         main(["-t", str(files / "invite.txt"), "-d", str(files / "missing.csv"), "--where", "consent"])
     assert info.value.code == 2
     assert "where (--where) needs COLUMN=VALUE or COLUMN!=VALUE, got 'consent'" in capsys.readouterr().err
+
+
+def test_strict_exclude_option(files, capsys):
+    (files / "invite.txt").write_text("Subject: Hi\nCc: optout@example.org\n\nHi\n", encoding="utf-8")
+    (files / "optouts.txt").write_text("optout@example.org\n", encoding="utf-8")
+    base = ["-t", str(files / "invite.txt"), "-d", str(files / "people.csv"), "--from", "t@example.org"]
+    assert main([*base, "--exclude", str(files / "optouts.txt")]) == 0
+    assert "warning: row 1: Cc: left out optout@example.org" in capsys.readouterr().err
+    assert main([*base, "--exclude", str(files / "optouts.txt"), "--strict-exclude"]) == 2
+    assert "row 1: Cc holds optout@example.org, which is excluded" in capsys.readouterr().err

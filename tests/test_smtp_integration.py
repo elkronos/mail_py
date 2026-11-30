@@ -878,3 +878,26 @@ def test_sigterm_finishes_the_message_in_flight(server, tmp_path):
     assert "Stopped by SIGTERM after 1 of 2 recipient(s): sent: 1." in err and "--resume" in err
     assert [(r["to"], r["status"]) for r in read_log(log)] == [("ann@example.org", "sent")]
     assert server.commands.count(("MAIL", "team@example.org")) == 1  # bo was never started
+
+
+def test_excluded_cc_and_bcc_are_not_delivered(server, people, sleeps, tmp_path):
+    tpl = Template(subject="s", text="t", headers={"Cc": "{advisor}", "Bcc": "archive@example.org"})
+    rows = [dict(people[0], advisor="Lee <lee@example.org>; optout@example.org"), dict(people[1], advisor="")]
+    report = send(server, rows, template=tpl, exclude=["optout@example.org", "archive@example.org"])
+    assert [r.status for r in report.results] == ["sent", "sent"]
+    assert [d.rcpt_tos for d in server.delivered] == [["ann@example.org", "lee@example.org"], ["bo@example.org"]]
+    assert server.delivered[0].message["Cc"] == "Lee <lee@example.org>"
+    assert "Cc" not in server.delivered[1].message
+    assert [str(i) for i in report.issues if "left out" in i.message] == [
+        "warning: row 1: Cc: left out optout@example.org, which is excluded (exclude= list)",
+        "warning: row 1: Bcc: left out archive@example.org, which is excluded (exclude= list)",
+        "warning: row 2: Bcc: left out archive@example.org, which is excluded (exclude= list)",
+    ]
+    server.delivered.clear()
+    report = send(
+        server, rows[1:], extra_headers={"Cc": "optout@example.org; lee@example.org"}, exclude=["optout@example.org"]
+    )
+    assert [d.rcpt_tos for d in server.delivered] == [["bo@example.org", "lee@example.org"]]
+    assert [str(i) for i in report.issues if "left out" in i.message] == [
+        "warning: row 1: Cc: left out optout@example.org, which is excluded (exclude= list)"
+    ]

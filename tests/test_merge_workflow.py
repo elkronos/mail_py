@@ -1616,3 +1616,39 @@ def test_bad_cc_names_the_bad_part(people):
         "error: row 3: invalid address in Cc: 'Advisors: lee@example.org;': group syntax ('Team: a@example.org;') is "
         "not supported; list the addresses separated by commas",
     ]
+
+
+def test_strict_exclude_makes_an_excluded_cc_an_error(people, fake_smtp, tmp_path):
+    tpl = Template(subject="Hi", text="Hi\n", headers={"Cc": "{advisor}"})
+    rows = [dict(p, advisor="lee@example.org") for p in people]
+    rows[2]["advisor"] = "optout@example.org"
+    options = dict(sender=SENDER, dry_run=False, transport=gmail(), log_path=tmp_path / "log.jsonl")
+    with pytest.raises(DataError) as caught:
+        mail_merge(tpl, rows, exclude=["optout@example.org"], strict_exclude=True, **options)
+    assert [str(i) for i in caught.value.issues] == [
+        "error: row 3: Cc holds optout@example.org, which is excluded (exclude= list); remove it from the data, "
+        "or drop strict_exclude (--strict-exclude)"
+    ]
+    assert fake_smtp.instances == []
+
+
+def test_an_exclusion_matched_only_in_cc_does_not_warn_it_matches_nobody(people):
+    tpl = Template(subject="Hi", text="Hi\n", headers={"Bcc": "audit@example.org"})
+    report = mail_merge(tpl, people[:1], sender=SENDER, exclude=[["audit@example.org"], ["zed@example.org"]])
+    assert [i.message for i in report.issues] == [
+        "Bcc: left out audit@example.org, which is excluded (list 1)",
+        "list 2: none of its 1 address(es) is in the recipient data",
+    ]
+    assert "Bcc" not in report.messages[0]
+
+
+def test_the_envelope_is_checked_against_the_exclusion_lists(people, monkeypatch):
+    import email_merge_tool.merge as merge_module
+
+    monkeypatch.setattr(merge_module, "_without_excluded", lambda name, value, skip, strict: (value, []))
+    tpl = Template(subject="Hi", text="Hi\n", headers={"Cc": "optout@example.org"})
+    with pytest.raises(DataError) as caught:
+        mail_merge(tpl, people[:1], sender=SENDER, exclude=["optout@example.org"])
+    assert [str(i) for i in caught.value.issues] == [
+        "error: row 1: the message would reach optout@example.org, which is excluded (exclude= list)"
+    ]
