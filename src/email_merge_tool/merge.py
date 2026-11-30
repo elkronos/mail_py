@@ -25,13 +25,14 @@ from .data import (
     DataError,
     Issue,
     _address_sources,
+    _column_issues,
     _load_address_source,
     _parse_mailbox,
+    _row_issues,
     _valid_address_list,
     is_valid_address,
     load_recipients,
     normalize_address,
-    validate_recipients,
 )
 from .experiment import Assignment, _check_options, _plan_arms, _record_status, _save
 from .message import _unsubscribe_uris, attachment_name, build_message, stamp_date, wire_bytes
@@ -243,7 +244,9 @@ def mail_merge(
     **Nothing is sent unless** ``dry_run=False`` **and a transport is given.**
     Every recipient is validated before the first message goes out, so a bad
     row 900 cannot leave you having emailed rows 1-899 and not knowing what to
-    do next.
+    do next. Rows this run skips (excluded, or recorded in the send log on
+    resume) are only checked for duplicate addresses, so a deleted attachment
+    of someone sent yesterday does not stop today's run.
 
     Args:
         templates: A :class:`Template`, a template file path, or several of
@@ -447,31 +450,55 @@ def mail_merge(
     if attachment_field:
         fields.add(attachment_field)
     optional -= {variant_field, attachment_field, *([strata] if isinstance(strata, str) else strata or [])}
-    issues = validate_recipients(
-        records, fields, to_field=to_field, allow_duplicates=allow_duplicates, optional_fields=optional
-    )
+    issues = _column_issues(records, fields, to_field)
     keys = {normalize_address(r.get(to_field) or "") for r in records}
     skip: dict[str, str] = {}  # excluded address -> the label of the first list holding it
     sources: dict[str, set[str]] = {}
+    source_issues: list[Issue] = []
     if exclude is not None:
         sources, source_issues = _load_sources(exclude, "exclude", to_field)
-        issues[:0] = source_issues
         for label, found in sources.items():
             for key in found:
                 skip.setdefault(key, label)
-        issues += _source_warnings(sources, keys, "exclude") if not source_issues else []
     already: Mapping[str, set[str | None]] = {}  # logged address -> the row keys it was sent for
     orphaned: set[str] = set()  # in `already` only through a 'sending' record without an outcome
     bounced: set[str] = set()  # resume skips these too, unless retry_bounced
+    log_issues: list[Issue] = []
     if log_path is not None:
         state, log_issues = _check_send_log(Path(log_path), resume, retry_bounced, keys)
-        issues[:0] = [i for i in log_issues if i.severity == "error"]
-        issues += [i for i in log_issues if i.severity != "error"]
-        already, orphaned = state.delivered, state.orphaned
         if resume:
-            issues += _template_changes(state.last_run, tpls, Path(log_path))
+            already, orphaned = state.delivered, state.orphaned
+            log_issues += _template_changes(state.last_run, tpls, Path(log_path))
         if resume and not retry_bounced:
             bounced = state.bounced
+
+    # Plan before validating rows: a row this run will not send (excluded, or
+    # sent by an earlier run) cannot stop it, as a deleted attachment of a
+    # message sent yesterday would.
+    row_keys = _row_keys(records)
+    rows = [
+        _Planned(row, record, to, normalize_address(to), None, None, None, 0, row_key=row_keys[row - 1])
+        for row, record in enumerate(records, start=1)
+        for to in [str(record.get(to_field) or "").strip()]
+    ]
+    plan_issues: list[Issue] = []
+    if not any(i.severity == "error" for i in issues):  # the address and placeholder columns exist
+        rows, plan_issues = _plan(
+            rows, skip=skip, already=already, orphaned=orphaned, bounced=bounced, allow_duplicates=allow_duplicates
+        )
+        issues += _row_issues(
+            records,
+            fields,
+            to_field=to_field,
+            allow_duplicates=allow_duplicates,
+            optional_fields=optional,
+            skipped=[p.reason for p in rows],
+        )
+    issues[:0] = source_issues
+    if exclude is not None and not source_issues:
+        issues += _source_warnings(sources, keys, "exclude")
+    issues[:0] = [i for i in log_issues if i.severity == "error"]
+    issues += [i for i in log_issues if i.severity != "error"]
     if sender and not is_valid_address(sender):
         issues.insert(0, Issue(None, "error", f"invalid sender address {sender!r}"))
     if dry_run and transport is not None and not previewer:
@@ -521,7 +548,7 @@ def mail_merge(
     if clash:
         issues.append(Issue(None, "warning", _clash_note(clash), where="attachments"))
 
-    # Render every message now, so template problems surface before sending.
+    # Render every message this run sends now, so template problems surface before sending.
     report = MergeReport(issues=[i for i in issues if i.severity == "warning"])
     errors = [i for i in issues if i.severity == "error"]
     if errors:
@@ -554,18 +581,13 @@ def mail_merge(
     report.assignments = arms.assignments
     labelled = len(tpls) > 1 or seed is not None or variant_field is not None or variants_from is not None
 
-    rows: list[_Planned] = []
-    row_keys = _row_keys(records)
     large: list[tuple[int, int]] = []  # (row, size) of messages over LARGE_MESSAGE
     large_html: list[tuple[int, int]] = []  # (row, size) of HTML parts over LARGE_HTML
     row_warnings: list[Issue] = []
-    for row, (record, variant) in enumerate(zip(records, arms.arms, strict=True), start=1):
-        if variant not in tpls:  # no message for this row in this run: validated, not rendered
-            to = str(record.get(to_field) or "").strip()
-            reason = arms.reasons[row - 1]
-            rows.append(
-                _Planned(row, record, to, normalize_address(to), variant, reason, None, 0, row_key=row_keys[row - 1])
-            )
+    for index, (p, variant) in enumerate(zip(rows, arms.arms, strict=True)):
+        row, record = p.row, p.record
+        if p.reason is not None or variant not in tpls:  # no message for this row in this run: not rendered
+            rows[index] = p._replace(variant=variant, reason=p.reason or arms.reasons[index])
             continue
         try:
             rendered = tpls[variant].render(record, to_field=to_field)
@@ -619,21 +641,15 @@ def mail_merge(
         except (TemplateError, ValueError, OSError) as exc:
             errors.append(Issue(row, "error", str(exc)))
             continue
-        rows.append(
-            _Planned(
-                row,
-                record,
-                rendered.to,
-                normalize_address(rendered.to),
-                variant,
-                None,
-                message,
-                size,
-                envelope,
-                row_keys[row - 1],
-                _header_addresses(message, "Cc"),
-                _header_addresses(message, "Bcc"),
-            )
+        rows[index] = p._replace(
+            to=rendered.to,
+            key=normalize_address(rendered.to),
+            variant=variant,
+            message=message,
+            size=size,
+            envelope=envelope,
+            cc=_header_addresses(message, "Cc"),
+            bcc=_header_addresses(message, "Bcc"),
         )
     if errors:
         raise DataError(_describe(errors), errors)
@@ -656,10 +672,8 @@ def mail_merge(
         logger.warning("%s", issue)
     report.issues += row_warnings
 
-    if not resume:
-        already, orphaned, bounced = {}, set(), set()
     used = _used_today(state) if daily_limit is not None else 0
-    planned, plan_issues = _plan(
+    planned, _ = _plan(
         rows,
         skip=skip,
         already=already,
@@ -1327,7 +1341,9 @@ def _plan(
     """``rows`` with each one's skip detail filled in (``reason``), None for a row to send, and warnings.
 
     The first that applies wins: excluded (``skip`` maps each excluded
-    address to the label of its list), already in the send log, a
+    address to the label of its list), a ``reason`` the row already has
+    (set by an earlier call, before the row was validated: such a row has no
+    message and is never sent), already in the send log, a
     'sending' record without an outcome (:data:`ORPHANED`), bounced, the
     ``limit`` of attempts reached, then ``daily_left`` recipients used up:
     the first row whose recipients do not fit, and every row to send after

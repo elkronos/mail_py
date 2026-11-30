@@ -632,38 +632,70 @@ def validate_recipients(
       ``optional_fields``: those whose every placeholder has a fallback, as
       in ``{first_name|there}``.
     """
-    issues: list[Issue] = []
+    issues = _column_issues(records, fields, to_field)
+    if any(i.severity == "error" for i in issues):
+        return issues
+    return issues + _row_issues(
+        records, fields, to_field=to_field, allow_duplicates=allow_duplicates, optional_fields=optional_fields
+    )
+
+
+def _column_issues(records: Sequence[Mapping[str, str]], fields: Iterable[str], to_field: str) -> list[Issue]:
+    """Dataset-level checks of :func:`validate_recipients`: rows present, the address column and every placeholder."""
     if not records:
         return [Issue(None, "error", "no recipients to send to")]
+    issues: list[Issue] = []
     columns = set().union(*(r.keys() for r in records))
-    needed = set(fields)
     if to_field not in columns:
         hint = difflib.get_close_matches(to_field, columns, n=1)
         suffix = f"; did you mean {hint[0]!r}?" if hint else ""
         issues.append(Issue(None, "error", f"address column {to_field!r} not found{suffix}"))
-    for missing in sorted(needed - columns):
+    for missing in sorted(set(fields) - columns):
         hint = difflib.get_close_matches(missing, columns, n=1)
         suffix = f"; did you mean {hint[0]!r}?" if hint else ""
         issues.append(Issue(None, "error", f"template uses {{{missing}}} but there is no such column{suffix}"))
-    if any(i.severity == "error" for i in issues):
-        return issues
+    return issues
 
+
+def _row_issues(
+    records: Sequence[Mapping[str, str]],
+    fields: Iterable[str],
+    numbers: Sequence[int] | None = None,
+    *,
+    to_field: str,
+    allow_duplicates: bool,
+    optional_fields: Iterable[str] = (),
+    skipped: Sequence[str | None] | None = None,
+) -> list[Issue]:
+    """Row checks of :func:`validate_recipients`, reported with the data row ``numbers`` (1, 2, ... by default).
+
+    ``skipped`` gives each record's reason for not being sent this run, or
+    None. Such a row is still checked for a duplicate address, the same as
+    every other row, so leaving one row out cannot hide that a person has
+    two; an empty or invalid address there is a warning, and nothing else
+    is checked.
+    """
+    issues: list[Issue] = []
     seen: dict[str, int] = {}
-    may_be_empty = set(optional_fields)
-    for row, record in enumerate(records, start=1):
+    needed = set(fields) - set(optional_fields)
+    for index, record in enumerate(records):
+        row = numbers[index] if numbers is not None else index + 1
+        reason = skipped[index] if skipped is not None else None
         address = (record.get(to_field) or "").strip()
-        if not address:
-            issues.append(Issue(row, "error", f"empty {to_field!r}"))
-            continue
-        parsed, reason = _parse_mailbox(address)
+        parsed, why = _parse_mailbox(address)
         if parsed is None:
-            issues.append(Issue(row, "error", f"invalid email address {address!r} ({reason})"))
+            problem = f"invalid email address {address!r} ({why})" if address else f"empty {to_field!r}"
+            if reason is None:
+                issues.append(Issue(row, "error", problem))
+            else:
+                issues.append(Issue(row, "warning", f"{problem}; not sent this run ({reason})"))
             continue
         key = parsed.addr_spec.lower()
         if key in seen and not allow_duplicates:
             issues.append(Issue(row, "error", f"duplicate address {address!r} (first seen in row {seen[key]})"))
         seen.setdefault(key, row)
-        for name in sorted(needed - may_be_empty):
-            if not (record.get(name) or "").strip():
-                issues.append(Issue(row, "warning", f"empty value for {{{name}}}"))
+        if reason is None:
+            for name in sorted(needed):
+                if not (record.get(name) or "").strip():
+                    issues.append(Issue(row, "warning", f"empty value for {{{name}}}"))
     return issues

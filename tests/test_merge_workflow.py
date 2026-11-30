@@ -1334,3 +1334,66 @@ def test_each_exclusion_list_is_checked_on_its_own(people, tmp_path):
         f"error: exclude list: address list not found: {tmp_path / 'missing.txt'}",
         "error: exclude list: 1 address list entry matches nobody:",
     ]
+
+
+def _with_certificates(people, tmp_path):
+    rows = []
+    for p in people:
+        cert = tmp_path / f"cert{p['id']}.txt"
+        cert.write_text("certificate\n", encoding="utf-8")
+        rows.append(dict(p, cert=str(cert)))
+    return rows
+
+
+def test_resume_does_not_need_files_of_people_already_sent(people, fake_smtp, tmp_path):
+    rows = _with_certificates(people, tmp_path)
+    log = tmp_path / "log.jsonl"
+    options = dict(sender=SENDER, dry_run=False, transport=gmail(), log_path=log, attachment_field="cert")
+    assert mail_merge(TPL, rows, limit=1, **options).sent == 1
+    (tmp_path / "cert1.txt").unlink()  # tidied up after Ann's message went out
+    report = mail_merge(TPL, rows, resume=True, **options)
+    assert [(r.to, r.status) for r in report.results] == [
+        ("ann@example.org", "skipped"),
+        ("bo@example.org", "sent"),
+        ("cy@example.org", "sent"),
+        ("di@example.org", "sent"),
+    ]
+
+
+def test_an_excluded_row_does_not_block_the_run(people, tmp_path):
+    rows = _with_certificates(people, tmp_path)
+    rows[1]["cert"] = str(tmp_path / "gone.txt")
+    rows[1]["first_name"] = ""  # no empty-value warning either: the row is not sent
+    report = mail_merge(TPL, rows, sender=SENDER, attachment_field="cert", exclude=["bo@example.org"])
+    assert [r.status for r in report.results] == ["dry_run", "skipped", "dry_run", "dry_run"]
+    assert report.issues == []
+    rows.append(dict(rows[2], first_name="Cy again"))  # an excluded row still counts as a duplicate
+    with pytest.raises(DataError, match="row 5: duplicate address 'cy@example.org'"):
+        mail_merge(TPL, rows, sender=SENDER, attachment_field="cert", exclude=["cy@example.org"])
+
+
+def test_errors_keep_their_data_row_numbers(people, tmp_path):
+    rows = _with_certificates(people, tmp_path)
+    rows[0]["cert"] = rows[2]["cert"] = str(tmp_path / "gone.txt")
+    with pytest.raises(DataError) as caught:
+        mail_merge(TPL, rows, sender=SENDER, attachment_field="cert", exclude=["ann@example.org"])
+    assert [str(i) for i in caught.value.issues] == [f"error: row 3: attachment not found: {tmp_path / 'gone.txt'}"]
+
+
+def test_a_row_skipped_at_validation_is_never_sent_later(people, fake_smtp, tmp_path, monkeypatch):
+    import email_merge_tool.merge as merge_module
+
+    log = tmp_path / "log.jsonl"
+    assert mail_merge(TPL, people[:1], sender=SENDER, dry_run=False, transport=gmail(), log_path=log).sent == 1
+    scans = []
+    real_scan = merge_module._scan
+
+    def scan(path):  # the log loses Ann's record between validation and the locked re-read
+        scans.append(path)
+        return real_scan(path) if len(scans) == 1 else merge_module._LogState()
+
+    monkeypatch.setattr(merge_module, "_scan", scan)
+    report = mail_merge(TPL, people, sender=SENDER, dry_run=False, transport=gmail(), log_path=log, resume=True)
+    assert len(scans) == 2
+    assert [(r.to, r.status) for r in report.results][0] == ("ann@example.org", "skipped")  # no message was built
+    assert [m["To"] for m in fake_smtp.instances[-1].sent] == ["bo@example.org", "cy@example.org", "di@example.org"]

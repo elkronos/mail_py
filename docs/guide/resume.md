@@ -90,6 +90,11 @@ correct even if you've sorted, filtered or appended to the CSV in the
 meantime. Tools that resume "from row N" can silently skip or repeat people
 when the file changes.
 
+Rows a run skips, because the log records them or an exclusion list names
+them, are not validated or rendered: a certificate deleted after its message
+went out, or an empty cell in an excluded row, does not stop the run. Every
+row is still checked for a duplicate address.
+
 With `--allow-duplicates` (`allow_duplicates=True`), one address can have
 several rows, such as one message per course. Each log line then carries a
 `row_key`, a fingerprint of the row's contents, and resume skips only the
