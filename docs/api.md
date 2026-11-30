@@ -46,6 +46,10 @@ Everything below can be imported from `email_merge_tool`.
 
 ::: email_merge_tool.write_assignments
 
+::: email_merge_tool.read_assignments
+
+::: email_merge_tool.design_path
+
 ::: email_merge_tool.Assignment
 
 ## Sending

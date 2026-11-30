@@ -488,7 +488,7 @@ def mail_merge(
         )
         variants = [a.variant for a in report.assignments]
         if assignments_path is not None:
-            write_assignments(assignments_path, report.assignments, seed=seed, strata=strata)
+            write_assignments(assignments_path, report.assignments, seed=seed, strata=strata, overwrite=True)
     elif variant_field:
         variants = [r[variant_field] for r in records]
     else:

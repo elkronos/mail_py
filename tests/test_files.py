@@ -12,6 +12,7 @@ from email_merge_tool import (
     SMTPConfig,
     SMTPTransport,
     Template,
+    design_path,
     mail_merge,
 )
 
@@ -65,8 +66,8 @@ def test_the_assignment_table_is_owner_only(people, tmp_path):
     b = Template(subject="b", text="b", name="b")
     table = tmp_path / "assignments.csv"
     mail_merge([a, b], people, sender=SENDER, seed=1, assignments_path=table)
-    assert mode(table) == 0o600
-    assert table.read_text(encoding="utf-8").splitlines()[0] == "address,variant,seed"
+    assert mode(table) == 0o600 and mode(design_path(table)) == 0o600
+    assert table.read_text(encoding="utf-8").splitlines()[0] == "address,variant,seed,block,status"
 
 
 def test_a_log_that_is_a_symbolic_link_is_refused(people, fake_smtp, tmp_path):

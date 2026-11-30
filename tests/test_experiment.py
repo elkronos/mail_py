@@ -1,5 +1,6 @@
 import csv
 import hashlib
+import json
 import random
 from collections import Counter
 from decimal import Decimal
@@ -7,7 +8,8 @@ from fractions import Fraction
 
 import pytest
 
-from email_merge_tool import assign_variants, write_assignments
+from email_merge_tool import DataError, assign_variants, design_path, read_assignments, write_assignments
+from email_merge_tool._spreadsheet import guard, unguard
 from email_merge_tool.experiment import _allocate, _rng_key, _weights
 
 
@@ -74,8 +76,123 @@ def test_write_assignments(tmp_path):
     path = tmp_path / "a.csv"
     write_assignments(path, result, seed=9, strata="grp")
     rows = list(csv.DictReader(path.open(encoding="utf-8")))
-    assert rows[0].keys() == {"address", "variant", "grp", "seed"}
-    assert len(rows) == 4 and rows[0]["seed"] == "9"
+    assert list(rows[0]) == ["address", "variant", "grp", "seed", "block", "status"]
+    assert len(rows) == 4 and rows[0]["seed"] == "9" and {r["status"] for r in rows} == {"not_sent"}
+    record = json.loads(design_path(path).read_text(encoding="utf-8"))
+    assert set(record) == {
+        "format",
+        "algorithm",
+        "seed",
+        "seed_sha256",
+        "arms",
+        "weights",
+        "strata",
+        "to_field",
+        "unit",
+        "id_field",
+        "cluster_field",
+        "exclude_before_assignment",
+        "excel_safe",
+        "templates",
+        "blocks",
+    }
+    assert record["seed"] == "9" and record["strata"] == ["grp"] and record["unit"] == "address"
+    assert record["seed_sha256"] == hashlib.sha256(b"9").hexdigest()
+    (block,) = record["blocks"]
+    assert block["block"] == 1 and block["units"] == 4 and block["algorithm"] == "assign-v2"
+    assert sorted(block["counts"]) == [[["a"], "A", 1], [["a"], "B", 1], [["b"], "A", 1], [["b"], "B", 1]]
+    assert read_assignments(path) == rows
+
+
+def test_rewriting_the_same_table_changes_nothing(tmp_path):
+    result = assign_variants(make(6), ["A", "B"], seed=9)
+    path = tmp_path / "a.csv"
+    write_assignments(path, result, seed=9, design={"weights": ["1", "1"]})
+    before = path.read_bytes(), design_path(path).read_bytes()
+    write_assignments(path, result, seed=9, design={"weights": ["1", "1"]})
+    assert (path.read_bytes(), design_path(path).read_bytes()) == before
+
+
+@pytest.mark.parametrize("name", ["variant", "seed", "status", "address", "block"])
+def test_reserved_strata_names_refused(tmp_path, name):
+    # 0.2.0 wrote a header such as address,variant,variant,seed.
+    rows = [{"email": f"p{i}@example.org", name: "x"} for i in range(4)]
+    result = assign_variants(rows, ["A", "B"], seed=1, strata=name)
+    with pytest.raises(ValueError, match=f"strata column '{name}' has the name of an assignment table column"):
+        write_assignments(tmp_path / "a.csv", result, seed=1, strata=name)
+    assert not (tmp_path / "a.csv").exists()
+
+
+def test_stratum_values_must_match_strata_names(tmp_path):
+    result = assign_variants(make(4), ["A", "B"], seed=1, strata="grp")
+    with pytest.raises(ValueError, match="1 stratum value"):
+        write_assignments(tmp_path / "a.csv", result, seed=1)
+
+
+def test_write_assignments_refuses_to_change_arms(tmp_path):
+    path = tmp_path / "a.csv"
+    first = assign_variants(make(20), ["A", "B"], seed=1)
+    write_assignments(path, first, seed=1)
+    before = path.read_bytes()
+    other = assign_variants(make(20), ["A", "B"], seed=2)
+    changed = sum(a.variant != b.variant for a, b in zip(first, other, strict=True))
+    with pytest.raises(ValueError, match=f"would change the arm of {changed} unit"):
+        write_assignments(path, other, seed=2)
+    assert path.read_bytes() == before
+    write_assignments(path, other, seed=2, overwrite=True)
+    assert [r["variant"] for r in read_assignments(path)] == [a.variant for a in other]
+
+
+def test_formula_cells_are_guarded_and_read_back(tmp_path):
+    rows = [
+        {"email": "=1+1@example.org", "g": "@SUM(1)"},
+        {"email": "b@example.org", "g": "-3"},
+        {"email": "c@example.org", "g": "'q"},
+        {"email": "d@example.org", "g": "plain"},
+    ]
+    result = assign_variants(rows, ["A", "B"], seed=1, strata="g")
+    path = tmp_path / "a.csv"
+    write_assignments(path, result, seed=1, strata="g")
+    raw = list(csv.reader(path.open(encoding="utf-8", newline="")))
+    assert [r[0] for r in raw[1:]] == ["'=1+1@example.org", "b@example.org", "c@example.org", "d@example.org"]
+    assert [r[2] for r in raw[1:]] == ["'@SUM(1)", "'-3", "''q", "plain"]
+    back = read_assignments(path)
+    assert [r["address"] for r in back] == ["=1+1@example.org", "b@example.org", "c@example.org", "d@example.org"]
+    assert [r["g"] for r in back] == ["@SUM(1)", "-3", "'q", "plain"]
+    write_assignments(path, result, seed=1, strata="g", excel_safe=False, overwrite=True)
+    raw = list(csv.reader(path.open(encoding="utf-8", newline="")))
+    assert [r[2] for r in raw[1:]] == ["@SUM(1)", "-3", "'q", "plain"]
+    assert [r["g"] for r in read_assignments(path)] == ["@SUM(1)", "-3", "'q", "plain"]
+
+
+def test_guard_round_trip():
+    cells = ["=1+1@x.example", "@SUM(1)", "-3", "+4", "\tx", "\rx", "'quoted", "''x", "plain", "", "a=b"]
+    assert [unguard(guard(c)) for c in cells] == cells
+    assert guard(None) == "" and guard(7) == "7"
+
+
+def test_a_table_from_0_2_0_is_read_as_written(tmp_path):
+    path = tmp_path / "a.csv"
+    path.write_text("address,variant,g,seed\nann@example.org,A,'q,7\n", encoding="utf-8")
+    assert read_assignments(path) == [{"address": "ann@example.org", "variant": "A", "g": "'q", "seed": "7"}]
+
+
+@pytest.mark.parametrize(
+    ("text", "error"),
+    [
+        ("address,variant,g,g\nann@example.org,A,x,y\n", "line 1: the column 'g' is in the header twice"),
+        ("address,arm\nann@example.org,A\n", "line 1: an assignment table needs a 'variant' column"),
+        ("variant,seed\nA,1\n", "line 1: an assignment table needs a 'variant' column and an 'address' or 'id'"),
+        ("address,variant,seed\nann@example.org,A,1\nbo@example.org,B\n", "line 3 has 2 cells and the header has 3"),
+        ('address,variant\nann@example.org,"A\n', "line"),
+        ("", "is empty"),
+    ],
+)
+def test_read_assignments_rejects_malformed(tmp_path, text, error):
+    path = tmp_path / "a.csv"
+    path.write_text(text, encoding="utf-8")
+    with pytest.raises(DataError, match=error):
+        read_assignments(path)
 
 
 @pytest.mark.parametrize("n", range(1, 7))
