@@ -5,6 +5,7 @@ from __future__ import annotations
 import dataclasses
 import inspect
 import logging
+import operator
 import re
 import time
 from collections.abc import Callable, Collection, Mapping, Sequence
@@ -299,6 +300,7 @@ def mail_merge(
             original is ``__cause__``). It is a :class:`FatalSendError` with
             ``report`` too; the message being sent is logged ``uncertain``.
     """
+    seed = _coerce_seed(seed)
     tpls = _as_templates(templates)
     records = load_recipients(recipients)
     if resume and log_path is None:
@@ -365,12 +367,13 @@ def mail_merge(
                 note = f"none of its {len(skip)} address(es) is in the recipient data"
                 issues.append(Issue(None, "warning", note, where="exclude list"))
     already: set[str] = set()
+    orphaned: set[str] = set()  # in `already` only through a 'sending' record without an outcome
     bounced: set[str] = set()  # resume skips these too, unless retry_bounced
     if log_path is not None:
         state, log_issues = _check_send_log(Path(log_path), resume, retry_bounced, keys)
         issues[:0] = [i for i in log_issues if i.severity == "error"]
         issues += [i for i in log_issues if i.severity != "error"]
-        already = set(state.delivered)
+        already, orphaned = set(state.delivered), state.orphaned
         if resume and not retry_bounced:
             bounced = state.bounced
     if sender and not is_valid_address(sender):
@@ -533,6 +536,12 @@ def mail_merge(
         if resume:
             already = current
             bounced = set() if retry_bounced else state.bounced
+        orphaned = state.orphaned
+        try:
+            _close_orphans(log, state)
+        except BaseException:
+            log.close()
+            raise
 
     active: Transport = DryRunTransport(output_dir)
     if transport is not None and (previewer or not dry_run):
@@ -559,7 +568,7 @@ def mail_merge(
                 if key in skip:
                     reason = "excluded"
                 elif key in already:
-                    reason = "already in the send log"
+                    reason = ORPHANED if key in orphaned else "already in the send log"
                 else:
                     reason = "bounced in an earlier run (retry_bounced or --retry-bounced sends to it again)"
                 result = Result(to, "skipped", variant_label, detail=reason)
@@ -569,47 +578,66 @@ def mail_merge(
                 if attempted and min_interval and not dry_run:
                     time.sleep(min_interval)
                 attempted += 1
+                message_id = str(message["Message-ID"])
+                if log is not None:  # on disk before the message goes out, so a crash leaves a trace
+                    try:
+                        log.write(type="sending", to=to, variant=variant_label, message_id=message_id)
+                    except OSError as exc:
+                        raise FatalSendError(
+                            f"could not write to the send log {log_path} ({exc}); {to} was not sent the message"
+                        ) from exc
                 counts = False
                 call = _SendState()
                 try:
-                    envelope = envelope if takes_envelope else None  # a dry-run previewer may not take it
-                    result, counts = _deliver(active, message, to, variant_label, dry_run, envelope, call)
-                except FatalSendError as exc:  # e.g. a quota or a failed reconnect: this one was not sent
-                    # An unexpected exception from a transport says nothing about whether it was sent.
-                    status = "uncertain" if isinstance(exc, TransportError) else "failed"
-                    code, text = _error_reply(exc)
-                    result = Result(
-                        to, status, variant_label, str(message["Message-ID"]), str(exc), code, _enhanced_status(text)
-                    )
-                    stop = exc
+                    try:
+                        envelope = envelope if takes_envelope else None  # a dry-run previewer may not take it
+                        result, counts = _deliver(active, message, to, variant_label, dry_run, envelope, call)
+                    except FatalSendError as exc:  # e.g. a quota or a failed reconnect: this one was not sent
+                        # An unexpected exception from a transport says nothing about whether it was sent.
+                        status = "uncertain" if isinstance(exc, TransportError) else "failed"
+                        code, text = _error_reply(exc)
+                        result = Result(to, status, variant_label, message_id, str(exc), code, _enhanced_status(text))
+                        stop = exc
+                    call.result = result
+                    if result.status in {"sent", "dry_run", "uncertain"}:  # an uncertain one most likely went out
+                        delivered += 1
+                    if dry_run:
+                        report.messages.append(message)
+                    if result.status == "sent":
+                        consecutive = 0
+                    elif counts:
+                        consecutive += 1
+                        if max_consecutive_failures and consecutive >= max_consecutive_failures:
+                            stop = FatalSendError(
+                                f"stopped after {consecutive} failed messages in a row; the last: {result.detail}. "
+                                "Check the account and the server, then resume to continue (failed messages are "
+                                "tried again). max_consecutive_failures (--max-failures) sets the number; 0 turns "
+                                "this check off."
+                            )
+                    report.results.append(result)
+                    if log is not None:
+                        try:
+                            _write(log, result, seed)
+                        except OSError as exc:
+                            call.log_failed = True
+                            raise FatalSendError(
+                                f"the send log {log_path} could not record that {to} is {result.status} ({exc}); "
+                                "its 'sending' record makes resume treat it as uncertain"
+                            ) from exc
                 except BaseException:
-                    outcome = _interrupted(active, call) if log is not None else None
-                    if log is not None and outcome is not None:  # e.g. Ctrl-C awaiting the reply
-                        status, detail = outcome
-                        _write(log, Result(to, status, variant_label, str(message["Message-ID"]), detail), seed)
+                    if log is not None and not call.log_failed:  # e.g. Ctrl-C: record what may have happened
+                        _log_interrupted(log, active, call, Result(to, "", variant_label, message_id), seed)
                     raise
-                if result.status in {"sent", "dry_run", "uncertain"}:  # an uncertain one most likely went out
-                    delivered += 1
-                if dry_run:
-                    report.messages.append(message)
-                if result.status == "sent":
-                    consecutive = 0
-                elif counts:
-                    consecutive += 1
-                    if max_consecutive_failures and consecutive >= max_consecutive_failures:
-                        stop = FatalSendError(
-                            f"stopped after {consecutive} failed messages in a row; the last: {result.detail}. "
-                            "Check the account and the server, then resume to continue (failed messages are "
-                            "tried again). max_consecutive_failures (--max-failures) sets the number; 0 turns "
-                            "this check off."
-                        )
+                if progress is not None:
+                    progress(result)
+                if stop is not None:
+                    raise stop
+                continue
             report.results.append(result)
             if log is not None:
                 _write(log, result, seed)
             if progress is not None:
                 progress(result)
-            if stop is not None:
-                raise stop
         finished = True
     except FatalSendError as exc:
         exc.report = report
@@ -629,7 +657,7 @@ def _error_reply(exc: BaseException) -> tuple[int | None, str]:
     return (code if isinstance(code, int) else None), _text(getattr(exc, "smtp_error", None) or "")
 
 
-def _write(log: SendLog, result: Result, seed: int | str | None) -> None:
+def _write(log: SendLog, result: Result, seed: object) -> None:
     log.write(
         to=result.to,
         status=result.status,
@@ -869,26 +897,72 @@ def _envelope_sender(value: str) -> str:
     return address.addr_spec
 
 
+#: The skip detail of a row whose 'sending' record has no outcome in the log.
+ORPHANED = "may have been sent when an earlier run stopped (no outcome was logged)"
+
+#: Fields an orphan's ``uncertain`` record copies from its ``sending`` record.
+_SENDING_FIELDS = ("to", "variant", "message_id", "run_id", "cc", "bcc", "row_key")
+
+
 @dataclass
 class _SendState:
-    """How far :func:`_deliver` got with one message, for a row whose send was interrupted."""
+    """How far one row's send got, for a row whose send was interrupted."""
 
     called: bool = False  # transport.send was called
     returned: bool = False  # transport.send returned
+    result: Result | None = None  # _deliver produced the row's Result
+    log_failed: bool = False  # writing the outcome failed; the 'sending' record stands
 
 
-def _interrupted(transport: Transport, state: _SendState) -> tuple[str, str] | None:
-    """The status and detail to log when an interrupt (Ctrl-C) escaped ``transport.send``, or None for no record."""
-    if not state.called or state.returned:
-        return None
+def _interrupted(transport: Transport, state: _SendState) -> tuple[str, str]:
+    """The status and detail to log for a row whose 'sending' record is written when an interrupt stops the run.
+
+    A row is logged ``failed`` only when nothing went out to its ``To``
+    address: ``transport.send`` was never called, or the transport says no
+    attempt transmitted the message (``transmitted`` is False). Every other
+    case is ``uncertain``.
+    """
+    before = "interrupted before the message was sent"
+    maybe = "interrupted while the message was being sent; it may have arrived"
+    if not state.called:
+        return "failed", before
+    if state.returned:  # send returned; the interrupt came before the outcome was known
+        return "uncertain", maybe
     if getattr(transport, "unconfirmed", False):
         return "uncertain", "interrupted after the message was sent; it may have arrived"
-    transmitted = getattr(transport, "transmitted", None)
-    if transmitted is True:
-        return "uncertain", "interrupted while the message was being sent; it may have arrived"
-    if transmitted is False and getattr(transport, "accepted", None):
-        return "failed", "interrupted before the message was sent" + _OTHERS
-    return None
+    if getattr(transport, "transmitted", None) is False:
+        return "failed", before + (_OTHERS if getattr(transport, "accepted", None) else "")
+    return "uncertain", maybe
+
+
+def _log_interrupted(log: SendLog, transport: Transport, state: _SendState, row: Result, seed: object) -> None:
+    """Write the outcome of an interrupted row; a failure to write is logged, not raised."""
+    if state.result is not None:  # the interrupt came between the send and its log record
+        result = state.result
+    else:
+        status, detail = _interrupted(transport, state)
+        result = dataclasses.replace(row, status=status, detail=detail)
+    try:
+        _write(log, result, seed)
+    except OSError as exc:
+        logger.warning("could not log that %s is %s: %s", result.to, result.status, exc)
+
+
+def _close_orphans(log: SendLog, state: _LogState) -> None:
+    """Write an ``uncertain`` record for each 'sending' record without an outcome, so every reader sees it."""
+    for sending in state.orphans.values():
+        fields = {name: sending[name] for name in _SENDING_FIELDS if name in sending}
+        log.write(**fields, status="uncertain", detail=ORPHANED, smtp_code=None, enhanced_status=None)
+
+
+def _coerce_seed(seed: object) -> int | str | None:
+    """``seed`` as an int, a string or None: an integer type (numpy's, say) becomes an int, anything else its text."""
+    if seed is None or isinstance(seed, (int, str)):
+        return seed
+    try:
+        return operator.index(seed)  # type: ignore[arg-type]
+    except TypeError:
+        return str(seed)
 
 
 def _deliver(

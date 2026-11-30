@@ -10,6 +10,22 @@ server's reply behind a failure or bounce, such as `550` and `"5.1.1"`, and
 are `null` otherwise. Lines are flushed and `fsync`-ed as they are written, so
 the log survives a crash or power loss. Dry runs don't write to the log.
 
+Before each message goes out, the log gets a `sending` line (`"type":
+"sending"`, with `to`, `variant` and `message_id`), and the line above follows
+once the server has answered. If the run is killed or the machine loses power
+in between, the `sending` line has no outcome, and the message may have
+arrived: resume skips that address ("may have been sent when an earlier run
+stopped") and logs it as `uncertain`. Readers that look only at lines with a
+`status` (or without a `type`) see the same records as before. Each message
+costs two writes to disk, which only shows on a fast local relay with
+`--rate 0`.
+
+If writing to the log fails (a full disk, say), the run stops: before a send,
+nothing is sent to that person; after it, the `sending` line already makes
+resume treat the person as `uncertain`. When you press Ctrl-C, the message
+being sent is logged as `failed` only if nothing went out to its `To` address;
+otherwise it is `uncertain`.
+
 The log names everyone you mailed, so a new log is created readable by you
 only (mode `0600` on Linux and macOS, in a new folder with mode `0700`), and a
 log path that is a symbolic link is refused. The dry run's `.eml` files and

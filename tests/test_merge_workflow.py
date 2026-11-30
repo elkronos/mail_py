@@ -938,8 +938,140 @@ def test_interrupt_after_the_server_accepted_is_uncertain(people, fake_smtp, mon
     with pytest.raises(KeyboardInterrupt):
         mail_merge(TPL, people, sender=SENDER, dry_run=False, transport=transport, log_path=log)
     assert transport.transmitted is True
-    assert [(r["to"], r["status"]) for r in read_log(log)] == [("ann@example.org", "uncertain")]
+    assert [(r["to"], r.get("type"), r.get("status")) for r in read_log(log, all_records=True)] == [
+        ("ann@example.org", "sending", None),
+        ("ann@example.org", None, "uncertain"),
+    ]
     monkeypatch.setattr(fake_smtp, "sendmail", sendmail)
     again = mail_merge(TPL, people, sender=SENDER, dry_run=False, transport=gmail(), log_path=log, resume=True)
     assert [r.status for r in again.results] == ["skipped", "sent", "sent", "sent"]
     assert [m["To"] for c in fake_smtp.instances for m in c.sent].count("ann@example.org") == 1
+
+
+def test_interrupt_after_deliver_returned_is_never_failed(people, fake_smtp, monkeypatch, tmp_path):
+    from email_merge_tool import merge
+
+    log = tmp_path / "log.jsonl"
+    deliver = merge._deliver
+
+    def sent_then_interrupted(*args, **kwargs):
+        deliver(*args, **kwargs)
+        raise KeyboardInterrupt  # after the server took it, before mail_merge saw the result
+
+    monkeypatch.setattr(merge, "_deliver", sent_then_interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        mail_merge(TPL, people, sender=SENDER, dry_run=False, transport=gmail(), log_path=log)
+    ((to, status, detail),) = [(r["to"], r["status"], r["detail"]) for r in read_log(log)]
+    assert (to, status) == ("ann@example.org", "uncertain") and "may have arrived" in detail
+    monkeypatch.setattr(merge, "_deliver", deliver)
+    again = mail_merge(TPL, people, sender=SENDER, dry_run=False, transport=gmail(), log_path=log, resume=True)
+    assert [r.status for r in again.results] == ["skipped", "sent", "sent", "sent"]
+    assert [m["To"] for c in fake_smtp.instances for m in c.sent].count("ann@example.org") == 1
+
+
+def test_interrupt_before_the_send_is_failed_and_resumed(people, fake_smtp, monkeypatch, tmp_path):
+    from email_merge_tool import merge
+
+    log = tmp_path / "log.jsonl"
+    stamp_date = merge.stamp_date
+
+    def interrupted(message):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(merge, "stamp_date", interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        mail_merge(TPL, people, sender=SENDER, dry_run=False, transport=gmail(), log_path=log)
+    assert [(r["to"], r["status"], r["detail"]) for r in read_log(log)] == [
+        ("ann@example.org", "failed", "interrupted before the message was sent")
+    ]
+    monkeypatch.setattr(merge, "stamp_date", stamp_date)
+    again = mail_merge(TPL, people, sender=SENDER, dry_run=False, transport=gmail(), log_path=log, resume=True)
+    assert [r.status for r in again.results] == ["sent"] * 4
+
+
+def test_seed_with_index_is_logged_as_int(people, fake_smtp, tmp_path):
+    class Seed:
+        def __index__(self):
+            return 7
+
+    a = Template(subject="a", text="a", name="a")
+    b = Template(subject="b", text="b", name="b")
+    log = tmp_path / "log.jsonl"
+    report = mail_merge([a, b], people, sender=SENDER, seed=Seed(), dry_run=False, transport=gmail(), log_path=log)
+    assert report.sent == 4
+    assert {r["seed"] for r in read_log(log)} == {7}
+    assert report.assignments == mail_merge([a, b], people, sender=SENDER, seed=7).assignments
+
+
+def test_log_write_failure_after_send_stops_and_resume_skips(people, fake_smtp, monkeypatch, tmp_path):
+    from email_merge_tool.sendlog import SendLog
+
+    log = tmp_path / "log.jsonl"
+    write = SendLog.write
+
+    def disk_full_on_outcomes(self, **fields):
+        if fields.get("type") != "sending":
+            raise OSError(28, "No space left on device")
+        write(self, **fields)
+
+    monkeypatch.setattr(SendLog, "write", disk_full_on_outcomes)
+    with pytest.raises(FatalSendError, match="could not record that ann@example.org is sent .*uncertain") as info:
+        mail_merge(TPL, people, sender=SENDER, dry_run=False, transport=gmail(), log_path=log)
+    assert [r.status for r in info.value.report.results] == ["sent"]
+    monkeypatch.setattr(SendLog, "write", write)
+    again = mail_merge(TPL, people, sender=SENDER, dry_run=False, transport=gmail(), log_path=log, resume=True)
+    assert [(r.status, r.detail) for r in again.results][0] == (
+        "skipped",
+        "may have been sent when an earlier run stopped (no outcome was logged)",
+    )
+    assert [m["To"] for c in fake_smtp.instances for m in c.sent].count("ann@example.org") == 1
+
+
+def test_failed_sending_write_sends_nothing(people, fake_smtp, monkeypatch, tmp_path):
+    from email_merge_tool.sendlog import SendLog
+
+    def disk_full(self, **fields):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(SendLog, "write", disk_full)
+    with pytest.raises(FatalSendError, match="could not write to the send log .*ann@example.org was not sent") as info:
+        mail_merge(TPL, people, sender=SENDER, dry_run=False, transport=gmail(), log_path=tmp_path / "log.jsonl")
+    assert info.value.report.results == []
+    assert [c.sent for c in fake_smtp.instances] == [[]]
+
+
+def test_surrogate_detail_is_logged(people, tmp_path):
+    from email_merge_tool import PermanentSendError
+
+    class Refusing:
+        def open(self):
+            pass
+
+        def send(self, message):
+            raise PermanentSendError("bad \udc80 name")
+
+        def close(self):
+            pass
+
+    log = tmp_path / "log.jsonl"
+    report = mail_merge(TPL, people[:1], sender=SENDER, dry_run=False, transport=Refusing(), log_path=log)
+    assert report.failed == 1
+    assert [r["detail"] for r in read_log(log)] == ["bad \udc80 name"]
+    assert b"\\udc80" in log.read_bytes() and log.read_bytes().decode("utf-8")
+
+
+def test_a_sending_record_without_an_outcome_is_uncertain(people, fake_smtp, tmp_path):
+    log = tmp_path / "log.jsonl"
+    sending = {"type": "sending", "to": "ann@example.org", "variant": None, "message_id": "<x@example.org>"}
+    log.write_text(json.dumps(sending) + "\n", encoding="utf-8")
+    with pytest.raises(DataError, match="already records 1 sent or uncertain"):
+        mail_merge(TPL, people, sender=SENDER, dry_run=False, transport=gmail(), log_path=log)
+    preview = mail_merge(TPL, people, sender=SENDER, log_path=log, resume=True)
+    assert [(r.status, r.detail) for r in preview.results][0] == (
+        "skipped",
+        "may have been sent when an earlier run stopped (no outcome was logged)",
+    )
+    mail_merge(TPL, people, sender=SENDER, dry_run=False, transport=gmail(), log_path=log, resume=True)
+    closed = [r for r in read_log(log) if r["to"] == "ann@example.org" and r["status"] != "skipped"]
+    assert [(r["status"], r["message_id"]) for r in closed] == [("uncertain", "<x@example.org>")]
+    assert "ann@example.org" not in [m["To"] for c in fake_smtp.instances for m in c.sent]

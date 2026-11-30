@@ -32,7 +32,7 @@ from email.utils import getaddresses
 from pathlib import Path
 from typing import Any
 
-from ._files import make_private_dir, open_private
+from ._files import fsync_dir, make_private_dir, open_private
 from .data import DataError, is_valid_address, normalize_address
 from .transport import _bounced
 
@@ -55,8 +55,16 @@ class SendLog:
     def __init__(self, path: str | Path) -> None:
         self.path = Path(path)
         make_private_dir(self.path.parent)
-        self._handle = os.fdopen(open_private(self.path, os.O_WRONLY | os.O_APPEND), "a", encoding="utf-8")
+        created = not os.path.lexists(self.path)
+        self._fd: int | None = open_private(self.path, os.O_WRONLY | os.O_APPEND)
         self._windows_lock = False
+        if created:  # so the new file's name survives a power loss too
+            fsync_dir(self.path.parent)
+
+    def _fileno(self) -> int:
+        if self._fd is None:
+            raise ValueError(f"send log {self.path} is closed")
+        return self._fd
 
     def lock(self) -> None:
         """Lock the log file against other runs until it is closed, then repair a torn last line.
@@ -72,7 +80,7 @@ class SendLog:
                 be the only record of a sent message (a log written by an
                 earlier version); the file is then left unchanged.
         """
-        fd = self._handle.fileno()
+        fd = self._fileno()
         try:
             if sys.platform == "win32":
                 import msvcrt
@@ -98,7 +106,7 @@ class SendLog:
 
     def _repair_tail(self) -> None:
         """Remove a last line without its newline (see :meth:`lock`), keeping the address it names."""
-        self._handle.flush()
+        fd = self._fileno()
         data = self.path.read_bytes()
         if not data or data.endswith(b"\n"):
             return
@@ -110,16 +118,15 @@ class SendLog:
         except ValueError:
             pass
         else:  # a whole line that lost only its newline
-            self._handle.write("\n")
-            self._handle.flush()
-            os.fsync(self._handle.fileno())
+            _write_all(fd, b"\n")
+            os.fsync(fd)
             return
         text = _decode(fragment, first=start == 0)
         found = _salvage(text)
         if found is None and not _written_with_sending_records(data[:start]):
             raise DataError(_damaged(self.path, number, "cut short", text))
-        os.ftruncate(self._handle.fileno(), start)
-        os.fsync(self._handle.fileno())
+        os.ftruncate(fd, start)
+        os.fsync(fd)
         if isinstance(found, dict):
             logger.warning(
                 "removed an incomplete last line from %s; it names %s, now logged as uncertain", self.path, found["to"]
@@ -129,29 +136,56 @@ class SendLog:
             logger.warning("removed an incomplete last line from %s: %r", self.path, text[:80])
 
     def write(self, **fields: Any) -> None:
+        """Append one record, with a ``timestamp``, and ``fsync`` it before returning.
+
+        The line is UTF-8; a lone surrogate (from an undecodable file name,
+        for example) is written as its ``\\udcxx`` escape, which reads back
+        as the same text. If the write fails part-way, the file is cut back
+        to where it was, so no partial line is left.
+
+        Raises:
+            OSError: the record could not be written in full.
+        """
         record = {"timestamp": datetime.now(timezone.utc).isoformat(timespec="seconds"), **fields}
-        self._handle.write(json.dumps(record, ensure_ascii=False) + "\n")
-        self._handle.flush()
-        os.fsync(self._handle.fileno())
+        line = (json.dumps(record, ensure_ascii=False, default=str) + "\n").encode("utf-8", "backslashreplace")
+        fd = self._fileno()
+        size = os.fstat(fd).st_size
+        try:
+            _write_all(fd, line)
+            os.fsync(fd)
+        except BaseException:
+            try:
+                os.ftruncate(fd, size)
+            except OSError:
+                pass
+            raise
 
     def close(self) -> None:
-        if sys.platform == "win32" and self._windows_lock and not self._handle.closed:
+        if self._fd is None:
+            return
+        fd, self._fd = self._fd, None
+        if sys.platform == "win32" and self._windows_lock:
             import msvcrt
 
-            fd = self._handle.fileno()
             os.lseek(fd, _WINDOWS_LOCK_OFFSET, os.SEEK_SET)
             try:
                 msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
             except OSError:
                 pass  # closing the file releases it too
             self._windows_lock = False
-        self._handle.close()
+        os.close(fd)
 
     def __enter__(self) -> SendLog:
         return self
 
     def __exit__(self, *exc: object) -> None:
         self.close()
+
+
+def _write_all(fd: int, data: bytes) -> None:
+    view = memoryview(data)
+    while view:
+        view = view[os.write(fd, view) :]
 
 
 def read_log(path: str | Path, *, all_records: bool = False) -> Iterator[dict[str, Any]]:
@@ -378,6 +412,8 @@ class _LogState:
     stale_bounces: int = 0
     #: ``sending`` records without a later outcome of the same ``message_id``.
     orphans: dict[str, dict[str, Any]] = field(default_factory=dict)
+    #: Addresses in ``delivered`` only because of an orphan ``sending`` record.
+    orphaned: set[str] = field(default_factory=set)
     #: The last ``run`` header, and whether its ``run_end`` followed.
     last_run: dict[str, Any] | None = None
     last_run_ended: bool = False
@@ -414,17 +450,19 @@ def _scan(path: str | Path) -> _LogState:
                 state.damaged.append((number, str(record["to"])))
             _count(state, record)
     for record in state.orphans.values():
-        _count(state, dict(record, status="uncertain"))
+        _count(state, dict(record, status="uncertain"), orphan=True)
     return state
 
 
-def _count(state: _LogState, record: dict[str, Any]) -> None:
+def _count(state: _LogState, record: dict[str, Any], *, orphan: bool = False) -> None:
     to = record.get("to")
     if not to:
         return
     status = record.get("status")
     if status in DELIVERED_STATUSES:
         for key in _logged_keys(str(to)):
+            if orphan and key not in state.delivered:
+                state.orphaned.add(key)
             state.delivered.setdefault(key, set()).add(record.get("row_key"))
         when = _timestamp(record.get("timestamp"))
         if when is not None:

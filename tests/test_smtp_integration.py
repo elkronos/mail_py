@@ -6,6 +6,7 @@ the bytes on the wire are what a provider would see.
 """
 
 import asyncio
+import os
 import socket
 import ssl
 from dataclasses import dataclass
@@ -58,10 +59,12 @@ class Handler:
     starts with ``421`` closes the connection after it is sent. The DATA reply
     ``"drop"`` keeps the message and closes the connection without replying.
     ``stop()`` and ``start()`` take the server down and bring it back on the
-    same port, like an outage.
+    same port, like an outage. ``data_delay`` holds the reply to DATA for that
+    many seconds after the message is kept, like a slow server.
     """
 
     def __init__(self):
+        self.data_delay: float = 0
         self.mail: list[str | None] = []
         self.rcpt: dict[str, list[str | None]] = {}
         self.data: list[str | None] = []
@@ -107,6 +110,8 @@ class Handler:
                 tls,
             )
             self.delivered.append(delivered)
+        if self.data_delay:
+            await asyncio.sleep(self.data_delay)
         if reply == "drop":
             server.transport.abort()
             return "250 never sent"
@@ -766,3 +771,67 @@ def test_the_size_check_skips_rows_left_for_a_later_run(serve, people, sleeps, t
     with pytest.raises(FatalSendError, match="1 message\\(s\\) are larger: row 2"):
         send(server, rows, template=big, tmp_path=tmp_path, limit=1, resume=True)
     assert server.count("MAIL") == 1  # the second run stopped before its first message
+
+
+def _cli(tmp_path, handler, log, *extra):
+    """The command line, run in its own process, sending to the test server."""
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    (tmp_path / "invite.txt").write_text("Subject: Hi {first_name}\n\nDear {first_name}\n", encoding="utf-8")
+    (tmp_path / "people.csv").write_text("email,first_name\nann@example.org,Ann\nbo@example.org,Bo\n", encoding="utf-8")
+    src = str(Path(__file__).resolve().parent.parent / "src")
+    env = dict(os.environ, PYTHONPATH=os.pathsep.join(filter(None, [src, os.environ.get("PYTHONPATH")])))
+    # socket.getfqdn is a slow DNS lookup on some machines; the in-process fixture cannot reach the child.
+    code = "import socket, sys; socket.getfqdn = lambda name='': 'localhost.localdomain'; "
+    code += "from email_merge_tool.cli import main; sys.exit(main(sys.argv[1:]))"
+    args = ["-t", str(tmp_path / "invite.txt"), "-d", str(tmp_path / "people.csv"), "--from", "team@example.org"]
+    args += ["--host", "127.0.0.1", "--port", str(handler.port), "--security", "none", "--no-auth"]
+    args += ["--rate", "0", "--log", str(log), *extra]
+    return subprocess.Popen(
+        [sys.executable, "-c", code, *args],
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+
+
+def _wait_for(condition, seconds=30):
+    import time
+
+    deadline = time.monotonic() + seconds
+    while not condition():
+        if time.monotonic() > deadline:
+            raise AssertionError("timed out")
+        time.sleep(0.05)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="SIGKILL")
+def test_killed_run_is_uncertain_on_resume(server, tmp_path):
+    import signal
+
+    log = tmp_path / "log.jsonl"
+    server.data_delay = 5  # the server has ann's message; its reply is late
+    run = _cli(tmp_path, server, log, "--send", "--yes")
+    _wait_for(lambda: server.count("DATA") == 1)
+    run.send_signal(signal.SIGKILL)  # a crash, a power loss or `kill -9`
+    run.communicate(timeout=30)
+    assert [d.rcpt_tos for d in server.delivered] == [["ann@example.org"]]
+    assert [(r.get("type"), r["to"]) for r in read_log(log, all_records=True)] == [("sending", "ann@example.org")]
+
+    server.data_delay = 0
+    preview = _cli(tmp_path, server, log, "--resume")
+    out, err = preview.communicate(timeout=30)
+    assert preview.returncode == 0, err
+    assert "Dry run: 1 message(s) ready, 1 skipped." in out
+
+    resumed = _cli(tmp_path, server, log, "--resume", "--send", "--yes")
+    out, err = resumed.communicate(timeout=30)
+    assert resumed.returncode == 0, err
+    assert [d.rcpt_tos for d in server.delivered] == [["ann@example.org"], ["bo@example.org"]]  # ann once
+    assert [(r["to"], r["status"]) for r in read_log(log) if r["status"] != "skipped"] == [
+        ("ann@example.org", "uncertain"),
+        ("bo@example.org", "sent"),
+    ]
