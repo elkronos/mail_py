@@ -3,6 +3,10 @@
 ## Unreleased
 
 ### Added
+- Recipients and exclusion lists from Excel workbooks (`.xlsx`), with `--sheet` and the new `xlsx` extra. Whole numbers, leading zeros and dates read as Excel shows them, and hidden rows get a warning.
+- `--encoding` and `--delimiter` (`encoding=`, `delimiter=`). Semicolon, tab and UTF-16 exports from Excel are recognized, and a file that is not UTF-8 is read as Windows-1252 with a warning instead of refused.
+- polars DataFrames as recipient data.
+- Errors and warnings about a row give its line in the file, as in `row 2 (line 5)`, and `Issue.line` holds it.
 - `email-merge bounces PATH -o bounced.txt` and `read_bounces()` collect the addresses of dead mailboxes from bounce messages (`.eml` files, mbox files or folders) into a list for `--exclude`. `--log` keeps only addresses that were sent the mailing, so a forged bounce cannot suppress someone else.
 - Local images in an HTML template (`<img src="logo.png">`) are sent inside the message as inline `cid:` images, read from the template's folder or `image_dir=`. A missing file, or one outside that folder, fails validation. Such images used to reach recipients as broken links.
 - Markdown templates: a `.md` file, or `parse_template(..., format="markdown")`, becomes an HTML body with a generated text part. It needs the new `markdown` extra.
@@ -50,6 +54,10 @@
 - A no-contact holdout arm: `mail_merge(seed=..., holdout_weight=W)` and `--holdout-weight W` add an arm named `holdout` with weight W next to the templates'. Its people are validated, assigned and recorded in the table with status `holdout`, and never sent anything: they are skipped with "holdout: the no-contact arm", are not logged one by one, and do not count toward `limit`. With a holdout, `seed` works with one template. A later run can send the winning text to the holdout with `--variants-from` and `--variant-map holdout=winner`.
 
 ### Fixed
+- A whole-number pandas column with a missing value is written `7`, not `7.0`; dates are written without `00:00:00`; `bytes` values are decoded instead of sent as `b'...'`; a DataFrame with several levels of column names is refused with advice.
+- Addresses over the RFC 5321 lengths (64 before the `@`, 254 in all, 63 per domain part) fail validation; servers refused them later.
+- Column hints ignore case, spaces and punctuation, so `{first_name}` suggests `First Name`, and list the columns when none is close.
+- Validation parses each address once instead of eight times, so large lists are checked faster.
 - A non-ASCII `List-Id` or other `List-` header keeps its `<id>` or `<URI>` readable and encodes only the text around it.
 - HTML without `</head>` or `<body>` is no longer taken for blank, and a row whose HTML comes out blank is sent as text only. A template with a declaration such as `<![x]>` gets a one-line error on Python 3.10.
 - `{netid}@example.org`, `{first}.{last}@example.org` and `{email} (name)` work in address headers; their values were quoted as display names.
@@ -103,6 +111,9 @@
 - The survey example's `analyze.py` reads the table with `read_assignments` and the arms and strata from its design record, matches responders with the tool's address parser (a line such as `Bo Chen <bo1@example.edu>` used to be missed), prints the rates per stratum, adds a stratum-weighted difference next to the pooled one, leaves out people recorded as `excluded`, lists responders who are not in the table, and exits with 1 and "run wave1.py first" when there is no table. It used to have the arm names written into it. `wave1.py` prints `report.balance()`, and the example's table and design record are in the repository.
 
 ### Changed
+- Paths in the `--attachment-field` column are read from the recipient file's folder (they were read from the working directory) and must stay in it, so data from other people cannot attach any file on the computer. `--attachment-root` (`attachment_root=`) names another folder.
+- Every loaded record has every column, and two column names that differ only in surrounding spaces are an error. A column named `Email` is used for `--to-field email`, with a warning.
+- JSON numbers stay as written: `1.10` was sent as `1.1`.
 - Progress lines show each row's arm when a run has a holdout, with one template too.
 - A string in an exclusion list that ends in `.txt`, `.csv` or `.json`, or names an existing file, is always read as a file: `"optout@2024.csv"` used to count as an address when no such file existed. The error for invalid entries says they match nobody.
 - The documentation states what resume guarantees: with a send log and `--resume`, one run per log at a time, nobody in `To` is sent the same mailing twice by the tool, and it lists the limits (`uncertain` messages, `Cc`/`Bcc` of a retried row, runs without the log). README and the resume guide used to call resume crash-safe while a crash right after a send could still repeat it.

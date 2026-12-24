@@ -265,7 +265,7 @@ def test_max_size_limits_messages(files, fake_smtp, capsys):
     args = ["-t", str(files / "invite.txt"), "-d", str(files / "people.csv"), "--from", "t@example.org"]
     assert main([*args, "--attach", str(files / "big.bin"), "--max-size", "0.3"]) == 2
     err = capsys.readouterr().err
-    assert "row 1: the message is 0.5 MB as sent, over the 0.3 MB limit" in err and "big.bin (0.4 MB)" in err
+    assert "row 1 (line 2): the message is 0.5 MB as sent, over the 0.3 MB limit" in err and "big.bin (0.4 MB)" in err
     assert main([*args, "--attach", str(files / "big.bin"), "--max-size", "0"]) == 0
     with pytest.raises(SystemExit):
         main([*args, "--max-size", "-1"])
@@ -549,9 +549,9 @@ def test_strict_exclude_option(files, capsys):
     (files / "optouts.txt").write_text("optout@example.org\n", encoding="utf-8")
     base = ["-t", str(files / "invite.txt"), "-d", str(files / "people.csv"), "--from", "t@example.org"]
     assert main([*base, "--exclude", str(files / "optouts.txt")]) == 0
-    assert "warning: row 1: Cc: left out optout@example.org" in capsys.readouterr().err
+    assert "warning: row 1 (line 2): Cc: left out optout@example.org" in capsys.readouterr().err
     assert main([*base, "--exclude", str(files / "optouts.txt"), "--strict-exclude"]) == 2
-    assert "row 1: Cc holds optout@example.org, which is excluded" in capsys.readouterr().err
+    assert "row 1 (line 2): Cc holds optout@example.org, which is excluded" in capsys.readouterr().err
 
 
 @pytest.mark.skipif(not hasattr(signal, "SIGHUP"), reason="POSIX signals")

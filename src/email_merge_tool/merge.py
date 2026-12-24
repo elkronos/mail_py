@@ -29,6 +29,7 @@ from .data import (
     _address_sources,
     _column_issues,
     _load_address_source,
+    _load_records,
     _parse_address_list,
     _parse_mailbox,
     _parse_where,
@@ -36,7 +37,6 @@ from .data import (
     _valid_address_list,
     _where_keeps,
     is_valid_address,
-    load_recipients,
     normalize_address,
 )
 from .experiment import HOLDOUT, Assignment, _check_options, _plan_arms, _record_status, _save
@@ -253,6 +253,7 @@ def mail_merge(
     allow_duplicates: bool = False,
     attachments: Sequence[str | Path] = (),
     attachment_field: str | None = None,
+    attachment_root: str | Path | None = None,
     max_message_size: int | None = 25_000_000,
     output_dir: str | Path | None = None,
     progress: Callable[[Result], None] | None = None,
@@ -409,7 +410,13 @@ def mail_merge(
         attachments: Files attached to every message.
         attachment_field: Column with per-recipient file path(s), separated
             by ``;`` (e.g. a personalised certificate). Paths may contain
-            placeholders. Relative paths are resolved from the working directory.
+            placeholders. They are read from ``attachment_root``, and a path
+            that leads out of it is an error.
+        attachment_root: Folder of the files ``attachment_field`` names. The
+            default is the folder of the recipient file, or the working
+            directory for an upload (bytes or an open file). For records
+            built in Python the default is no such limit, and relative paths
+            start at the working directory.
         max_message_size: The largest message allowed, in bytes, measured as
             sent (attachments grow by about a third when encoded). A larger
             message fails validation for its row, naming its attachments.
@@ -480,7 +487,13 @@ def mail_merge(
         holdout_weight=holdout_weight,
         template_names=list(tpls),
     )
-    records = load_recipients(recipients)
+    loaded = _load_records(recipients)
+    records: list[dict[str, str]] = loaded
+    if isinstance(attachments, (str, Path)):
+        attachments = [attachments]
+    root = Path(attachment_root) if attachment_root is not None else loaded.folder
+    if root is not None and attachment_root is not None and not root.is_dir():
+        raise ValueError(f"attachment_root (--attachment-root) is not a folder: {attachment_root}")
     if resume and log_path is None:
         raise ValueError("resume=True needs log_path")
     if retry_bounced and not resume:
@@ -528,7 +541,12 @@ def mail_merge(
     fields |= {c for c in (id_field, cluster_field) if c}
     optional -= {variant_field, attachment_field, id_field, cluster_field}
     optional -= {*([strata] if isinstance(strata, str) else strata or [])}
-    issues = _column_issues(records, fields, to_field)
+    load_issues = [Issue(None, "warning", note) for note in loaded.notes]
+    found_field = _address_field(records, to_field)
+    if found_field != to_field:
+        load_issues.append(Issue(None, "warning", f"addresses read from column {found_field!r}"))
+        to_field = found_field
+    issues = load_issues + _column_issues(records, fields, to_field)
     keys = {normalize_address(r.get(to_field) or "") for r in records}
     kept = list(range(len(records)))  # the records `where` keeps, by index
     if where is not None and not any(i.severity == "error" for i in issues):
@@ -652,6 +670,8 @@ def mail_merge(
     if clash:
         issues.append(Issue(None, "warning", _clash_note(clash), where="attachments"))
 
+    issues = [_with_line(i, loaded.lines) for i in issues]
+
     # Render every message this run sends now, so template problems surface before sending.
     report = MergeReport(issues=[i for i in issues if i.severity == "warning"])
     errors = [i for i in issues if i.severity == "error"]
@@ -682,6 +702,7 @@ def mail_merge(
     if resume and log_path is not None and labelled:  # with one plain template, a renamed file is no new arm
         arms.issues += _arm_changes(chosen, arms.labels, state.latest_delivered, to_field)
     arms.issues = [i if i.row is None else dataclasses.replace(i, row=kept[i.row - 1] + 1) for i in arms.issues]
+    arms.issues = [_with_line(i, loaded.lines) for i in arms.issues]
     errors = [i for i in arms.issues if i.severity == "error"]
     if errors:
         raise DataError(_describe(errors), errors)
@@ -741,7 +762,8 @@ def mail_merge(
             envelope = _envelope_sender(fill(envelope_from, record)) if envelope_from else None
             files = [Path(p) for p in attachments]
             if attachment_field:
-                files += [Path(fill(p.strip(), record)) for p in record[attachment_field].split(";") if p.strip()]
+                named = [fill(p.strip(), record) for p in record[attachment_field].split(";") if p.strip()]
+                files += [_attachment_path(name, root) if root is not None else Path(name) for name in named]
             missing = [str(p) for p in files if not p.is_file()]
             if missing:
                 raise TemplateError(f"attachment not found: {', '.join(missing)}")
@@ -786,7 +808,9 @@ def mail_merge(
             bcc=_header_addresses(message, "Bcc"),
         )
     if errors:
+        errors = [_with_line(i, loaded.lines) for i in errors]
         raise DataError(_describe(errors), errors)
+    row_warnings = [_with_line(i, loaded.lines) for i in row_warnings]
     if large:
         row, size = max(large, key=lambda item: item[1])
         note = (
@@ -2003,6 +2027,40 @@ def _refusal_reply(reply: object) -> tuple[int | None, str]:
 
 def _reply_text(value: object) -> str:
     return _text(value) if isinstance(value, (bytes, str)) else repr(value)[:200]
+
+
+def _with_line(issue: Issue, lines: Sequence[int]) -> Issue:
+    """``issue`` with the line of the data file its row starts on, when the lines are known."""
+    if issue.row is None or issue.line is not None or not 0 < issue.row <= len(lines):
+        return issue
+    return dataclasses.replace(issue, line=lines[issue.row - 1])
+
+
+def _address_field(records: Sequence[Mapping[str, str]], to_field: str) -> str:
+    """``to_field``, or the one column named like it in another letter case."""
+    if not records or to_field in records[0]:
+        return to_field
+    same = [name for name in records[0] if name.casefold() == to_field.strip().casefold()]
+    return same[0] if len(same) == 1 else to_field
+
+
+def _attachment_path(name: str, root: Path) -> Path:
+    """The file a recipient's attachment cell names, which must be inside ``root``.
+
+    The data often comes from other people, so a path that leaves the folder
+    (``../``, an absolute path or a link) could send out any file here.
+    """
+    try:
+        target = (root / name).resolve()
+        inside = target.is_relative_to(root.resolve())
+    except (OSError, ValueError, RuntimeError):  # a NUL byte, or a loop of links
+        raise TemplateError(f"attachment path {name!r} cannot be used") from None
+    if not inside:
+        raise TemplateError(
+            f"attachment {name!r} is outside {root}; paths from the data stay in that folder, or in the one named "
+            "with --attachment-root (attachment_root=)"
+        )
+    return root / name
 
 
 def _describe(errors: Sequence[Issue], shown: int = 20) -> str:

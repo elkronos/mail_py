@@ -311,7 +311,16 @@ library, whose choices differ between Python versions.
 
 `attachments=[...]` (`--attach FILE`) adds files to every message, and
 `attachment_field="column"` (`--attachment-field COLUMN`) adds each row's own
-files. Paths in that column are separated by `;` and may contain placeholders.
+files. Paths in that column are separated by `;`. Each path may hold
+placeholders, filled in after the split, so a cell of `certs/{id}.pdf` works
+and so does a value with a `;` in it.
+
+The paths are read from the folder of the recipient file, and must stay in
+it: `../`, a link or an absolute path that leads elsewhere fails validation,
+because recipient data often comes from other people and could name any file
+on your computer. To keep the files somewhere else, name that folder with
+`--attachment-root DIR` (`attachment_root=`). Records built in Python have no
+such limit, and their relative paths start at the working directory.
 
 - **Type:** from the file extension, using a table built into the tool, so a
   file gets the same type on every machine and Python version (`.pdf`,

@@ -19,7 +19,7 @@ from typing import Any
 from . import __version__
 from ._files import write_private
 from .bounces import read_bounces
-from .data import DataError, _parse_where, load_address_list
+from .data import DataError, _load_records, _parse_where, load_address_list
 from .experiment import HOLDOUT
 from .merge import MergeReport, Result, mail_merge
 from .sendlog import LOG_STATUSES, _scan, sent_addresses
@@ -57,7 +57,7 @@ examples:
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="email-merge",
-        description="Personalized bulk email from a template and a CSV/JSON file, with validation, "
+        description="Personalized bulk email from a template and a CSV, Excel or JSON file, with validation, "
         "dry runs, resumable sending and randomized message experiments.",
         epilog=EPILOG,
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -79,7 +79,18 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="FILE",
         help="HTML version of the matching --template (give once per --template)",
     )
-    g.add_argument("-d", "--data", required=True, metavar="FILE", help="recipients (.csv or .json)")
+    g.add_argument("-d", "--data", required=True, metavar="FILE", help="recipients (.csv, .tsv, .xlsx or .json)")
+    g.add_argument(
+        "--encoding",
+        metavar="NAME",
+        help="encoding of --data, e.g. cp1252 (default: UTF-8, else Windows-1252 with a warning)",
+    )
+    g.add_argument(
+        "--delimiter",
+        metavar="CHAR",
+        help="what separates the fields of a CSV --data file: one character, or 'tab' (default: detected)",
+    )
+    g.add_argument("--sheet", metavar="NAME", help="sheet of an Excel --data file (default: the first)")
     g.add_argument("--to-field", default="email", metavar="COLUMN", help="address column (default: email)")
     g.add_argument("--from", dest="sender", metavar="ADDRESS", help='sender, e.g. "Lab <lab@example.org>"')
     g.add_argument(
@@ -106,6 +117,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     g.add_argument("--attach", action="append", default=[], metavar="FILE", help="attach FILE to every message")
     g.add_argument("--attachment-field", metavar="COLUMN", help="column with per-recipient file path(s), ';'-separated")
+    g.add_argument(
+        "--attachment-root",
+        metavar="DIR",
+        help="folder --attachment-field paths are read from and must stay in (default: the folder of --data)",
+    )
     g.add_argument("--allow-duplicates", action="store_true", help="allow an address on several rows")
     g.add_argument(
         "--allow-literal-braces",
@@ -429,6 +445,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         ]
         several = len(templates) > 1 or bool(args.holdout_weight)  # show each result's arm
         weights = [w.strip() for w in args.weights.split(",")] if args.weights else None
+        # Loaded once, so what is sent is what the preview showed even if the file changes meanwhile.
+        people = _load_records(args.data, encoding=args.encoding, delimiter=args.delimiter, sheet=args.sheet)
         common = dict(
             sender=args.sender,
             envelope_from=args.envelope_from,
@@ -462,10 +480,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             allow_duplicates=args.allow_duplicates,
             attachments=args.attach,
             attachment_field=args.attachment_field,
+            attachment_root=args.attachment_root,
             max_message_size=round(args.max_size * 1_000_000) or None,
         )
         # Always validate with a dry run first; it is also what --send confirms.
-        preview = mail_merge(templates, args.data, dry_run=True, output_dir=args.output_dir, **common)
+        preview = mail_merge(templates, people, dry_run=True, output_dir=args.output_dir, **common)
         _show_preview(preview, args.preview)
         source = None
         if args.variant_field:
@@ -502,7 +521,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         with stop:
             report = mail_merge(
                 templates,
-                args.data,
+                people,
                 dry_run=False,
                 transport=transport,
                 min_interval=interval,

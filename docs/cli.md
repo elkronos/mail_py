@@ -16,7 +16,10 @@ Without `--send`, the command validates everything, prints the first message
 | --- | --- |
 | `-t, --template FILE` | Template (`.txt`, `.html`, or `.md` with the `markdown` extra). `NAME=FILE` names it, as in `-t control=invite.txt`; the default name is the file name without its extension. Repeat it for experimental variants. The name is recorded in the send log's `variant` field and the assignments table. |
 | `--html FILE` | HTML version of the matching `-t`. Give it once per `-t`, in the same order. |
-| `-d, --data FILE` | Recipients, `.csv` or `.json`. |
+| `-d, --data FILE` | Recipients: `.csv`, `.tsv`, `.xlsx` (with the `xlsx` extra) or `.json`. See [recipient data](guide/data.md). |
+| `--encoding NAME` | Encoding of `--data`, such as `cp1252`. By default UTF-8, and Windows-1252 with a warning for a CSV file that isn't. |
+| `--delimiter CHAR` | What separates the fields of a CSV `--data` file: one character, or `tab`. Detected by default. |
+| `--sheet NAME` | Sheet of an Excel `--data` file (default: the first). |
 | `--to-field COLUMN` | Address column (default `email`). |
 | `--from ADDRESS` | Sender, e.g. `"Lab <lab@example.org>"`. Not needed if the template has `From:`, which replaces it (with a warning when they differ). |
 | `--envelope-from ADDRESS` | Envelope sender (`MAIL FROM`), where bounces go, e.g. `bounces+{id}@example.org`. Placeholders are allowed. Also spelled `--return-path`. |
@@ -25,10 +28,11 @@ Without `--send`, the command validates everything, prints the first message
 | `--header 'NAME: VALUE'` | Add a header to every message, such as `Feedback-ID` or an `X-` header. Placeholders are allowed. Repeatable. See [provider and custom headers](guide/templates.md#provider-and-custom-headers). |
 | `--attach FILE` | Attach a file to every message. Repeatable. |
 | `--attachment-field COLUMN` | Column with per-recipient file path(s), `;`-separated. Placeholders are allowed. |
+| `--attachment-root DIR` | Folder those paths are read from and must stay in (default: the folder of `--data`). |
 | `--allow-duplicates` | Permit an address on several rows. |
 | `--allow-literal-braces` | Send brace text such as `{ name }` or `{{name}}` as written, without the placeholder-syntax check. See [coming from other tools](guide/templates.md#coming-from-other-tools). |
 | `--max-size MB` | Largest message allowed, measured as sent, in MB of 1,000,000 bytes (default 25; `0` for no limit). A larger message fails validation, naming its attachments. |
-| `--exclude FILE` | Addresses to skip: `.txt` (one per line), `.csv` or `.json`, or a `.jsonl` send log (its `sent` and `uncertain` addresses). Repeatable; every list applies, and the preview counts the rows each one skips. Every entry must be one valid address; see [reminder waves](guide/resume.md#reminder-waves). |
+| `--exclude FILE` | Addresses to skip: `.txt` (one per line), `.csv`, `.xlsx` or `.json`, or a `.jsonl` send log (its `sent` and `uncertain` addresses). Repeatable; every list applies, and the preview counts the rows each one skips. Every entry must be one valid address; see [reminder waves](guide/resume.md#reminder-waves). |
 | `--exclude-field COLUMN` | Address column of `--exclude` and `--only-sent-in` `.csv`/`.json` files. By default the column named like `--to-field` in any letter case, or a file's only column. |
 | `--exclude-status LIST` | The statuses an `--exclude` send log contributes, comma-separated: `sent`, `uncertain`, `failed`, `bounced` (default `sent,uncertain`). |
 | `--strict-exclude` | Make an excluded address in a row's `Cc` or `Bcc` an error. By default it is left out of the message, with a warning naming the row. |

@@ -209,8 +209,8 @@ To remind only non-responders:
 email-merge -t reminder.txt -d panel.csv --exclude responded.txt --send --log reminder1.jsonl
 ```
 
-`--exclude` accepts a `.txt` file with one address per line, a `.csv` or
-`.json` file with an address column, or a `.jsonl` send log. In a `.txt`
+`--exclude` accepts a `.txt` file with one address per line, a `.csv`,
+`.xlsx` or `.json` file with an address column, or a `.jsonl` send log. In a `.txt`
 file, blank lines, `#` comment lines, trailing `# comments`, and trailing
 commas or semicolons left by spreadsheet exports are ignored. Every other
 entry must be one valid address: a line such as `ann@example.org,

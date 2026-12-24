@@ -4,19 +4,49 @@
 
 | Source | Notes |
 | --- | --- |
-| `.csv` file | First row is the header. UTF-8, with or without a BOM (Excel's "CSV UTF-8" works). Blank lines are skipped. Quoting is strict: an unbalanced double quote is an error that names the line, instead of silently merging the rows below it into one cell. |
-| `.json` file | A top-level array of objects: `[{"email": "...", ...}, ...]`. Nested objects or arrays are rejected. |
+| `.csv` file | First row is the header. UTF-8 or an [Excel encoding](#encodings-and-delimiters); commas, semicolons or tabs. Blank lines are skipped. Quoting is strict: an unbalanced double quote is an error that names the line, instead of silently merging the rows below it into one cell. |
+| `.tsv` file | The same, with tabs between the fields. |
+| `.xlsx` file | An Excel workbook: the first sheet, or the one named with `--sheet`. Needs the `xlsx` extra; see [Excel files](#excel-files). |
+| `.json` file | A top-level array of objects: `[{"email": "...", ...}, ...]`. Nested objects or arrays are rejected. Numbers stay as written (`1.10`). |
 | bytes, or an open file | The contents of a `.csv` or `.json` file, such as an upload from a web form, read once. Text or binary mode both work. Read as CSV or JSON by the file's name when it ends in `.csv` or `.json`, otherwise as JSON when the content starts with `[` and as CSV otherwise; `format="csv"` or `format="json"` says which. CSV gets the same strict checks as a file, and errors name the file, or "uploaded data" for bytes. |
 | list of dicts | e.g. rows you built in Python. |
-| pandas `DataFrame` | Converted with `to_dict("records")`. `NaN` becomes an empty string. |
+| pandas or polars `DataFrame` | Missing values (`NaN`, `NaT`, `pd.NA`) become empty. A whole-number column that pandas holds as floats because a cell is missing is written without `.0`, and dates without a time as `2026-03-01`. The index is not read; call `reset_index()` if it holds data. |
 
 File extensions are case-insensitive. All values become strings, and missing
-or `null` values become `""`. Column names have surrounding spaces removed.
+or `null` values become `""`. Column names have surrounding spaces removed,
+and every row gets every column. Two columns with one name are an error.
 
-If your file isn't UTF-8 (for example, an older Excel export in Windows-1252),
-pass `load_recipients(path, encoding="cp1252")`, or better, re-save it as
-UTF-8. A file whose name does not end in `.csv` or `.json`, such as an export
+A file whose name does not end in `.csv` or `.json`, such as an export
 called `report.txt`, loads with `format="csv"` (or `"json"`).
+
+### Encodings and delimiters
+
+A CSV file is read as UTF-8, or as UTF-16 when it starts with the mark
+Excel's "Unicode Text" writes. A file that is neither, usually an older Excel
+export, is read as Windows-1252 with a warning: check the accented letters in
+the preview. For any other encoding, name it with `--encoding`
+(`encoding="cp1250"`), and it is then an error if the file doesn't fit.
+
+The delimiter is the one of comma, semicolon and tab that splits the header
+row into the most columns, so exports from Excel in countries that write
+`1,5` load as they are. `--delimiter` (`delimiter=`) sets another one, such
+as `"|"`.
+
+### Excel files
+
+```bash
+pip install "email-merge-tool[xlsx]"
+email-merge -t invite.txt -d panel.xlsx --sheet Wave1 --from lab@example.org
+```
+
+The first row that isn't empty is the header. Values are the ones Excel last
+saved, formulas included: whole numbers have no `.0`, a format such as
+`00000` keeps its leading zeros, and dates are written `2026-03-01`. Other
+number formats (currency, percent) are not applied, so put text you want
+shown as typed in a text cell. A cell with an error such as `#N/A` stops the
+run. Rows hidden by a filter are read too, with a warning.
+
+### Uploads
 
 An open file can be read only once, so to preview and then send from an
 upload, load it once and pass the list to both runs:
@@ -57,8 +87,8 @@ just the first, so you can fix them all in one pass.
 
 Rows the run skips (an exclusion list names them, or the send log records
 them on resume) are checked for duplicate addresses only, and an empty or
-invalid address there is a warning. Error and warning row numbers are the
-rows of the data file.
+invalid address there is a warning. Errors and warnings give the row's number and, for a file, the
+line it starts on: `row 2 (line 5)`.
 
 !!! note "What address validation can and can't do"
     The check is **syntactic**. The value is parsed the way the message's
