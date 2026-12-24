@@ -167,7 +167,8 @@
 - SMTP replies in `detail` read `ann@example.org (550 5.1.1 No such user)` instead of a Python dict of byte strings.
 - The tests send through a local SMTP server (aiosmtpd), including STARTTLS and implicit TLS with a test certificate authority. The `dev` extra installs aiosmtpd, hypothesis and trustme.
 - The `dev` extra pins ruff and adds mypy. CI type-checks the package and the examples with `mypy --strict` and fails below 90% branch coverage.
-- CI runs on Python 3.15, and on Windows and macOS with the oldest and newest supported versions.
+- CI runs on Python 3.15, and on Windows and macOS with the oldest and newest supported versions. The macOS
+  tests run weekly and on demand, so a pull request never waits for a macOS runner.
 - `list_unsubscribe` (`--list-unsubscribe`) accepts only `https:` and `http:` links with a host name and `mailto:` addresses, each in angle brackets. A template value without angle brackets fails validation once, with a hint to write `<https://...>`, instead of once per row. A value that is one placeholder holding a whole bracketed header (`"{unsub}"` with `<https://...>` in the cell) no longer works; write `<{unsub_url}>` with the bare URL in the cell. One-click unsubscribe checks for an `https:` link by its scheme.
 - `load_template(path, subject=...)` reads a header block only if it has a `Subject:` line, so a letter that starts with `Cc: Dean Lee <dean@example.org>` is sent as written instead of copying the dean. A file whose header block sets other headers but no `Subject` now has those lines in the body; add a `Subject:` line, or leave out `subject=`. Validation warns when a body starts with a line that looks like a header.
 - The assignment table's columns are `address`, `variant`, the strata, `seed`, `block` and `status` (`not_sent` until something is sent). The table is written to a temporary file that then replaces it, so a crash cannot leave half a table.

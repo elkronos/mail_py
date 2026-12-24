@@ -107,7 +107,9 @@ that connects with it, a row in the provider table of
 1. Set `__version__` in `src/email_merge_tool/__init__.py`.
 2. In `CHANGELOG.md`, rename `## Unreleased` to `## X.Y.Z - YYYY-MM-DD` and add
    a new, empty `## Unreleased` above it.
-3. Merge to `main` once the `all-green` check passes.
+3. Merge to `main` once the `all-green` check passes. The macOS tests are not
+   part of it: they run on Mondays, or from **Actions > macOS > Run workflow**,
+   which is worth doing before a release.
 4. Tag and push: `git tag -a vX.Y.Z -m X.Y.Z && git push origin vX.Y.Z`.
 5. Watch the Release workflow. It checks that the tag matches `__version__`
    and the CHANGELOG (with nothing left under `## Unreleased`), builds and tests the wheel, publishes to PyPI once the
