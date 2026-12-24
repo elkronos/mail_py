@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
+import html
 import logging
 import os
 import re
@@ -1031,6 +1033,8 @@ class DryRunTransport:
     preview exactly what recipients will see. Each file holds the bytes that
     would go over SMTP, ``Bcc`` included, and is named after the message's
     number and its ``To`` address, shortened with a hash past 80 characters.
+    A message with an HTML part also gets an ``.html`` file for a web
+    browser, and :data:`INDEX` lists every message with links to its files.
 
     Pass it as ``transport=`` to collect the messages or choose where they
     go; :func:`~email_merge_tool.mail_merge` treats every run with it as a
@@ -1053,6 +1057,9 @@ class DryRunTransport:
     #: The file in ``output_dir`` that lists the ``.eml`` files the last run wrote.
     MANIFEST = ".email-merge-dry-run"
 
+    #: The page in ``output_dir`` that lists the messages of the run.
+    INDEX = "email-merge-index.html"
+
     #: It sends nothing, so :func:`~email_merge_tool.mail_merge` treats a run with it as a dry run.
     delivers = False
 
@@ -1060,6 +1067,7 @@ class DryRunTransport:
         self.output_dir = Path(output_dir) if output_dir is not None else None
         self.messages: list[EmailMessage] = []
         self._manifest: TextIO | None = None
+        self._rows: list[str] = []
 
     def open(self) -> None:
         if self.output_dir is None:
@@ -1084,22 +1092,62 @@ class DryRunTransport:
                 self.open()
             assert self._manifest is not None
             name = f"{len(self.messages):05d}_{_file_label(str(message['To']))}.eml"
+            page = _browser_page(message)
+            names = [name] if page is None else [name, name.removesuffix(".eml") + ".html"]
             try:
-                self._manifest.write(name + "\n")  # listed first, so a file is never left unlisted
+                self._manifest.write("".join(n + "\n" for n in names))  # listed first, so no file is left unlisted
                 self._manifest.flush()
                 write_private(self.output_dir / name, wire_bytes(message, keep_bcc=True))
+                if page is not None:
+                    write_private(self.output_dir / names[1], page)
             except (OSError, MessageError) as exc:
                 raise FatalSendError(f"cannot write {self.output_dir / name}: {exc}") from exc
+            links = " ".join(f'<a href="{n}">{n.rpartition(".")[2]}</a>' for n in names)  # names hold no markup
+            cells = (len(self.messages), html.escape(str(message["To"])), html.escape(str(message["Subject"])), links)
+            self._rows.append("<tr>" + "".join(f"<td>{cell}</td>" for cell in cells) + "</tr>")
         return {}
 
     def close(self) -> None:
-        if self._manifest is not None:
-            self._manifest.close()
-            self._manifest = None
+        if self._manifest is None or self.output_dir is None:
+            return
+        self._manifest.close()
+        self._manifest = None
+        rows, self._rows = self._rows, []
+        try:
+            write_private(self.output_dir / self.INDEX, _INDEX_PAGE.format(rows="\n".join(rows)).encode("utf-8"))
+        except OSError as exc:
+            raise FatalSendError(f"cannot write {self.output_dir / self.INDEX}: {exc}") from exc
 
 
 # The names DryRunTransport gives its .eml files.
-_EML_NAME = re.compile(r"\d{5,}_[A-Za-z0-9._@-]*\.eml")
+_EML_NAME = re.compile(r"\d{5,}_[A-Za-z0-9._@-]*\.(eml|html)")
+
+_INDEX_PAGE = """\
+<!DOCTYPE html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Dry run</title>
+<style>body {{ font: 16px sans-serif; margin: 2em }} td, th {{ padding: .3em 1em; text-align: left }}</style></head>
+<body><h1>Dry run</h1>
+<p>No message was sent. The files hold personal data; delete the folder when you are done.</p>
+<table><thead><tr><th>Number</th><th>To</th><th>Subject</th><th>Files</th></tr></thead>
+<tbody>
+{rows}
+</tbody></table></body></html>
+"""
+
+
+def _browser_page(message: EmailMessage) -> bytes | None:
+    """The HTML part for a web browser, with its inline images in the page; None for a text message."""
+    part = message.get_body(("html",))
+    if part is None:
+        return None
+    page: str = part.get_content()
+    for image in message.walk():
+        cid = str(image["Content-ID"] or "").strip().strip("<>")
+        if cid and image.get_content_maintype() == "image":
+            data = base64.b64encode(image.get_payload(decode=True)).decode("ascii")  # type: ignore[arg-type]
+            page = page.replace(f"cid:{cid}", f"data:{image.get_content_type()};base64,{data}")
+    return b"\xef\xbb\xbf" + page.encode("utf-8")  # the mark outranks a charset the page itself names
 
 
 def _file_label(to: str) -> str:

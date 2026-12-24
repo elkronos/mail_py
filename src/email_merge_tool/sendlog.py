@@ -576,3 +576,51 @@ def _holder(path: Path) -> str:
     if run.last_run is None or run.last_run_ended:
         return ""
     return f" (started {run.last_run.get('timestamp', '?')}, process {run.last_run.get('pid', '?')})"
+
+
+#: The columns of a :func:`log_table` row.
+REPORT_COLUMNS = (
+    "address", "id", "status", "variant", "timestamp", "attempts", "detail", "smtp_code", "enhanced_status"
+)  # fmt: skip
+
+
+def log_table(path: str | Path) -> list[dict[str, Any]]:
+    """Each person in a send log with their latest status, in the order first mailed.
+
+    With several rows per address, each row has its own line. A message
+    whose outcome was never logged is ``uncertain``, as for resume. A person
+    who was sent the message stays ``sent`` (or ``uncertain``) when a later
+    attempt failed.
+
+    Raises:
+        DataError: the log does not exist or cannot be read reliably.
+    """
+    if not Path(path).is_file():
+        raise DataError(f"send log not found: {path}")
+    table: dict[tuple[str, str], dict[str, Any]] = {}
+    waiting: dict[str, tuple[tuple[str, str], dict[str, Any]]] = {}
+    for record in read_log(path, all_records=True):
+        kind = record.get("type", "message")
+        if kind not in ("message", "sending") or not record.get("to"):
+            continue
+        key = (normalize_address(str(record["to"])), str(record.get("row_key") or ""))
+        if kind == "sending":
+            waiting[str(record.get("message_id"))] = key, record
+            continue
+        waiting.pop(str(record.get("message_id")), None)
+        _enter(table, key, record, str(record.get("status")))
+    for key, record in waiting.values():
+        _enter(table, key, record, "uncertain")
+    return list(table.values())
+
+
+def _enter(
+    table: dict[tuple[str, str], dict[str, Any]], key: tuple[str, str], record: dict[str, Any], status: str
+) -> None:
+    before = table.get(key)
+    attempts = (before["attempts"] if before else 0) + 1
+    if before is not None and before["status"] in DELIVERED_STATUSES and status not in DELIVERED_STATUSES:
+        before["attempts"] = attempts
+        return
+    row = {name: record.get(name) for name in REPORT_COLUMNS}
+    table[key] = {**row, "address": key[0], "status": status, "attempts": attempts}

@@ -559,6 +559,24 @@ def stamp_date(message: Message) -> None:
         message["Date"] = value
 
 
+def _test_copy(message: EmailMessage, address: str) -> EmailMessage:
+    """``message`` as a test for ``address``: no other recipient, and ``[TEST]`` before the subject."""
+    copied = copy.copy(message)  # deleting or adding a header leaves the original's list alone
+    subject = f"[TEST] {message['Subject']}"
+    changed: dict[str, Any] = {
+        "To": _address_header("To", address),
+        "Subject": subject if subject.isascii() and "=?" not in subject else _encoded_subject(subject),
+        "Message-ID": message_id(str(message["Message-ID"]).strip("<>").rpartition("@")[2]),
+    }
+    dropped = {"to", "cc", "bcc", "subject", "message-id", "list-unsubscribe", "list-unsubscribe-post"}
+    for name in dropped:
+        del copied[name]
+    for name, value in changed.items():
+        copied[name] = value
+    stamp_date(copied)
+    return copied
+
+
 def message_id(domain: str) -> str:
     """A new ``Message-ID`` in ``domain``: 128 random bits, with the domain in ASCII (IDNA).
 

@@ -58,7 +58,7 @@ def test_dry_run_files_are_owner_only(people, tmp_path):
     mail_merge(TPL, people, sender=SENDER, output_dir=outbox)
     assert mode(outbox) == 0o700
     files = list(outbox.iterdir())
-    assert len(files) == 5  # four messages and the list of them
+    assert len(files) == 6  # four messages, the page and the list of them
     assert {mode(f) for f in files} == {0o600}
 
 

@@ -60,6 +60,7 @@ def test_send_confirmation_can_abort(files, fake_smtp, monkeypatch):
             "t@example.org",
             "--host",
             "localhost",
+            "--no-auth",
             "--send",
             "--log",
             str(files / "log.jsonl"),

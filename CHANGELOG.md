@@ -3,6 +3,13 @@
 ## Unreleased
 
 ### Added
+- `--test-to ADDRESS` and `send_test()`: send the first message of each template to yourself, without its `Cc`, `Bcc` and unsubscribe headers.
+- `--check` tests the server settings and login without sending.
+- A settings file (`--config`, or one in your configuration folder) for the server, login and rate, and `email-merge init DIR` for starter files.
+- `email-merge report LOG` and `log_table()`: each person's latest status, on screen or as a CSV file. `MergeReport` has `rows()`, `to_csv()` and `to_json()`.
+- `--password-file`, `--password-command`, `--oauth2-token-command`, `--ca-file`, `--dkim-key`, `--timeout`, `--retries`, `--smtp-debug`, `--quiet` and `--verbose`.
+- A summary before the confirmation: messages per template, sender, server, attachments and time needed.
+- `--output-dir` also writes HTML messages as `.html` with their images, and a page that lists them all.
 - OAuth2 logins: `SMTPConfig(oauth2_token=...)` takes a token or a function that returns one, called for every connection. Outlook.com needs this, and Microsoft 365 soon will.
 - Presets for Amazon SES (`ses:REGION`), Postmark, Mailgun, SendGrid and Brevo.
 - DKIM signing for relays that don't sign (`DKIMConfig`, `SMTPTransport(dkim=...)`), with the new `dkim` extra.
@@ -58,6 +65,10 @@
 - A no-contact holdout arm: `mail_merge(seed=..., holdout_weight=W)` and `--holdout-weight W` add an arm named `holdout` with weight W next to the templates'. Its people are validated, assigned and recorded in the table with status `holdout`, and never sent anything: they are skipped with "holdout: the no-contact arm", are not logged one by one, and do not count toward `limit`. With a holdout, `seed` works with one template. A later run can send the winning text to the holdout with `--variants-from` and `--variant-map holdout=winner`.
 
 ### Fixed
+- A closed pipe or a terminal that cannot show a character no longer stops a run while it sends.
+- Control characters and bidirectional overrides from the data are escaped in everything printed.
+- `--log` or `--assignments` that names an input file is refused; it would have overwritten the file.
+- Numbers out of range, such as `--rate -1` or `--port 0`, are refused instead of being ignored.
 - A whole-number pandas column with a missing value is written `7`, not `7.0`; dates are written without `00:00:00`; `bytes` values are decoded instead of sent as `b'...'`; a DataFrame with several levels of column names is refused with advice.
 - Addresses over the RFC 5321 lengths (64 before the `@`, 254 in all, 63 per domain part) fail validation; servers refused them later.
 - Column hints ignore case, spaces and punctuation, so `{first_name}` suggests `First Name`, and list the columns when none is close.
@@ -115,6 +126,10 @@
 - The survey example's `analyze.py` reads the table with `read_assignments` and the arms and strata from its design record, matches responders with the tool's address parser (a line such as `Bo Chen <bo1@example.edu>` used to be missed), prints the rates per stratum, adds a stratum-weighted difference next to the pooled one, leaves out people recorded as `excluded`, lists responders who are not in the table, and exits with 1 and "run wave1.py first" when there is no table. It used to have the arm names written into it. `wave1.py` prints `report.balance()`, and the example's table and design record are in the repository.
 
 ### Changed
+- The preview shows the first message of each template, not only the first message.
+- The SMTP login defaults to the address in the template's `From` when `--from` is not given, and a missing password or terminal is reported before the preview.
+- `--security none` never logs in, `--port 465` implies `--security ssl`, and `--port` and `--security` replace those of `--service`.
+- Unexpected errors print one line and exit with code 3; `--verbose` adds the details.
 - TLS 1.2 is the oldest version accepted, and `SMTPConfig` and `SMTPTransport` refuse values out of range (host, port, timeout, retries) when created, not at the first send.
 - Paths in the `--attachment-field` column are read from the recipient file's folder (they were read from the working directory) and must stay in it, so data from other people cannot attach any file on the computer. `--attachment-root` (`attachment_root=`) names another folder.
 - Every loaded record has every column, and two column names that differ only in surrounding spaces are an error. A column named `Email` is used for `--to-field email`, with a warning.

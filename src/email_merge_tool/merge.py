@@ -20,8 +20,10 @@ from email.errors import MessageError
 from email.message import EmailMessage
 from email.utils import getaddresses
 from pathlib import Path
-from typing import Any, NamedTuple
+from typing import Any, Literal, NamedTuple
 
+from ._files import write_private
+from ._spreadsheet import write_table
 from .data import (
     DataError,
     Issue,
@@ -40,7 +42,7 @@ from .data import (
     normalize_address,
 )
 from .experiment import HOLDOUT, Assignment, _check_options, _plan_arms, _record_status, _save
-from .message import _unsubscribe_uris, attachment_name, build_message, stamp_date, wire_bytes
+from .message import _test_copy, _unsubscribe_uris, attachment_name, build_message, stamp_date, wire_bytes
 from .sendlog import LOG_STATUSES, SendLog, _LogState, _scan
 from .templates import (
     ADDRESS_HEADERS,
@@ -75,7 +77,7 @@ from .transport import (
     _text,
 )
 
-__all__ = ["mail_merge", "MergeReport", "Result"]
+__all__ = ["mail_merge", "MergeReport", "Result", "Status", "send_test"]
 
 logger = logging.getLogger(__name__)
 
@@ -87,6 +89,10 @@ LARGE_MESSAGE = 10_000_000
 #: HTML parts larger than this (in bytes, before encoding) get a warning: Gmail
 #: shows about the first 102 KB of the HTML and hides the rest.
 LARGE_HTML = 90_000
+
+
+#: The outcomes a :class:`Result` can have.
+Status = Literal["sent", "dry_run", "failed", "bounced", "uncertain", "skipped"]
 
 
 @dataclass
@@ -112,7 +118,7 @@ class Result:
     """
 
     to: str
-    status: str
+    status: Status
     variant: str | None = None
     message_id: str | None = None
     detail: str = ""
@@ -138,6 +144,25 @@ class MergeReport:
     messages: list[EmailMessage] = field(default_factory=list)
     assignments: list[Assignment] = field(default_factory=list)
     filtered: int = 0
+
+    def rows(self) -> list[dict[str, Any]]:
+        """The results as dicts, one per recipient, for a DataFrame or your own export."""
+        return [dataclasses.asdict(result) for result in self.results]
+
+    def to_csv(self, path: str | Path) -> None:
+        """Write the results as a CSV file that opens in Excel.
+
+        A cell that a spreadsheet would run as a formula gets ``'`` in front.
+        A new file is readable by its owner only.
+        """
+        write_table(path, [f.name for f in dataclasses.fields(Result)], self.rows())
+
+    def to_json(self, path: str | Path | None = None) -> str:
+        """The results as a JSON array, also written to ``path`` when one is given."""
+        text = json.dumps(self.rows(), ensure_ascii=False, indent=2)
+        if path is not None:
+            write_private(Path(path), (text + "\n").encode("utf-8"))
+        return text
 
     def count(self, status: str) -> int:
         return sum(r.status == status for r in self.results)
@@ -189,6 +214,61 @@ class MergeReport:
         statuses = ("sent", "dry_run", "failed", "bounced", "uncertain", "skipped")
         parts = [f"{s}: {self.count(s)}" for s in statuses if self.count(s)]
         return ", ".join(parts) or "nothing to do"
+
+
+def send_test(report: MergeReport, transport: Transport, recipients: str | Sequence[str]) -> list[Result]:
+    """Send the first message of each variant to yourself before the real run.
+
+    The messages are those of a dry run. Each copy goes to the test
+    addresses only: ``Cc`` and ``Bcc`` are removed, ``[TEST]`` is put in
+    front of the subject, and the ``List-Unsubscribe`` headers are left out,
+    since they would unsubscribe the person the message was made for. Links
+    in the body are that person's. Nothing is written to a send log::
+
+        preview = mail_merge("invite.txt", "people.csv", sender=me)
+        send_test(preview, SMTPTransport(config), "me@example.org")
+
+    Args:
+        report: The report of a dry run.
+        transport: What sends the messages.
+        recipients: The address, or addresses, to send to.
+
+    Returns:
+        A :class:`Result` for each message and address.
+
+    Raises:
+        DataError: a test address is not valid, or the report has no messages.
+        FatalSendError: the server could not be used.
+    """
+    addresses = [recipients] if isinstance(recipients, str) else list(recipients)
+    bad = [a for a in addresses if not is_valid_address(a)]
+    if bad or not addresses:
+        raise DataError(f"invalid test address: {', '.join(map(repr, bad)) or 'none given'}")
+    ready = [r for r in report.results if r.status == "dry_run"]
+    first: dict[str | None, EmailMessage] = {}
+    for result, message in zip(ready, report.messages, strict=False):
+        first.setdefault(result.variant, message)
+    if not first:
+        raise DataError("no message to test: the report has none, so pass the report of a dry run")
+    results: list[Result] = []
+    transport.open()
+    try:
+        for variant, message in first.items():
+            for address in addresses:
+                copied = _test_copy(message, address)
+                result = Result(address, "sent", variant=variant, message_id=str(copied["Message-ID"]))
+                try:
+                    refused = transport.send(copied)
+                    if isinstance(refused, Mapping) and refused:
+                        result.status, result.detail = "failed", f"refused: {refused}"
+                except UncertainSendError as exc:
+                    result.status, result.detail = "uncertain", str(exc)
+                except PermanentSendError as exc:
+                    result.status, result.detail = "failed", str(exc)
+                results.append(result)
+    finally:
+        transport.close()
+    return results
 
 
 def _as_templates(templates: TemplateLike | Sequence[TemplateLike] | Mapping[str, TemplateLike]) -> dict[str, Template]:
@@ -1020,7 +1100,7 @@ def mail_merge(
                         result, counts = _deliver(active, message, to, variant_label, dry_run, envelope, call)
                     except FatalSendError as exc:  # e.g. a quota or a failed reconnect: this one was not sent
                         # An unexpected exception from a transport says nothing about whether it was sent.
-                        status = "uncertain" if isinstance(exc, TransportError) else "failed"
+                        status: Status = "uncertain" if isinstance(exc, TransportError) else "failed"
                         code, text = _error_reply(exc)
                         result = Result(to, status, variant_label, message_id, str(exc), code, _enhanced_status(text))
                         call.accepted = _accepted_by(active) if status == "failed" else None
@@ -1052,7 +1132,7 @@ def mail_merge(
                             ) from exc
                 except BaseException:
                     if log is not None and not call.log_failed:  # e.g. Ctrl-C: record what may have happened
-                        interrupted = Result(to, "", variant_label, message_id, id=pid)
+                        interrupted = Result(to, "uncertain", variant_label, message_id, id=pid)
                         _log_interrupted(log, active, call, interrupted, seed, row_fields)
                     raise
                 if progress is not None:
@@ -1864,7 +1944,7 @@ class _SendState:
     log_failed: bool = False  # writing the outcome failed; the 'sending' record stands
 
 
-def _interrupted(transport: Transport, state: _SendState) -> tuple[str, str]:
+def _interrupted(transport: Transport, state: _SendState) -> tuple[Status, str]:
     """The status and detail to log for a row whose 'sending' record is written when an interrupt stops the run.
 
     A row is logged ``failed`` only when nothing went out to its ``To``
@@ -1949,7 +2029,7 @@ def _deliver(
     except PermanentSendError as exc:
         state.accepted = _accepted_by(transport)
         code, text = _error_reply(exc)
-        status = "bounced" if _bounced(code, text) else "failed"
+        status: Status = "bounced" if _bounced(code, text) else "failed"
         logger.warning("%s: %s: %s", status, to, exc)
         result = Result(to, status, variant, message_id, str(exc), code, _enhanced_status(text))
         return result, _counts(code, text)

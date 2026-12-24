@@ -4,27 +4,44 @@ from __future__ import annotations
 
 import argparse
 import getpass
+import logging
+import math
 import os
 import shlex
 import signal
 import subprocess
 import sys
 import threading
-import unicodedata
-from collections.abc import Sequence
-from email.utils import parseaddr
+import traceback
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+from email.message import EmailMessage
 from pathlib import Path
 from typing import Any
 
 from . import __version__
+from ._console import one_line, say
+from ._dkim import DKIMConfig
 from ._files import write_private
+from ._secret import Secret
+from ._settings import SettingsError, apply_settings, default_path, read_secret_file, run_secret_command, write_starter
+from ._spreadsheet import write_table
 from .bounces import read_bounces
-from .data import DataError, _load_records, _parse_where, load_address_list
+from .data import DataError, _load_records, _parse_mailbox, _parse_where, is_valid_address, load_address_list
+from .errors import EmailMergeError
 from .experiment import HOLDOUT
-from .merge import MergeReport, Result, mail_merge
-from .sendlog import LOG_STATUSES, _scan, sent_addresses
-from .templates import TemplateError, load_template
-from .transport import PRESETS, FatalSendError, RunStoppedError, SMTPConfig, SMTPTransport
+from .merge import MergeReport, Result, mail_merge, send_test
+from .sendlog import LOG_STATUSES, REPORT_COLUMNS, _scan, log_table, sent_addresses
+from .templates import Template, TemplateError, load_template, placeholders
+from .transport import (
+    PRESETS,
+    SERVICE_LOGINS,
+    DryRunTransport,
+    FatalSendError,
+    RunStoppedError,
+    SMTPConfig,
+    SMTPTransport,
+)
 
 PASSWORD_ENV = "EMAIL_MERGE_PASSWORD"  # noqa: S105 (a variable name, not a secret)
 
@@ -32,9 +49,9 @@ EPILOG = f"""\
 By default nothing is sent: messages are validated, the first one is printed,
 and (with --output-dir) all are saved as .eml files. Add --send to deliver.
 
-The SMTP password is read from ${PASSWORD_ENV}, or prompted for. It is never
-accepted as a command-line argument, where it would be visible to other users
-and saved in shell history.
+The SMTP password is read from ${PASSWORD_ENV}, --password-file or
+--password-command, or prompted for. It is never accepted as a command-line
+argument, where it would be visible to other users and saved in shell history.
 
 --send needs --log FILE (or --no-log). If a run stops part-way (Ctrl-C, a daily limit,
 a dropped connection), run the same command again with --resume added: people
@@ -44,6 +61,8 @@ cannot email everyone a second time.
 
 other commands (each has its own --help):
   email-merge bounces    list the addresses that bounced, from mail files
+  email-merge report     show who was sent what, from a send log
+  email-merge init       write a sample template, recipients and settings
 
 examples:
   email-merge -t invite.txt -d people.csv --from "Lab <lab@example.org>"
@@ -68,7 +87,6 @@ def build_parser() -> argparse.ArgumentParser:
         "-t",
         "--template",
         action="append",
-        required=True,
         metavar="FILE",
         help="template file (.txt, .html or .md); NAME=FILE names it (default: the file name without extension); "
         "repeat for experimental variants",
@@ -79,7 +97,7 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="FILE",
         help="HTML version of the matching --template (give once per --template)",
     )
-    g.add_argument("-d", "--data", required=True, metavar="FILE", help="recipients (.csv, .tsv, .xlsx or .json)")
+    g.add_argument("-d", "--data", metavar="FILE", help="recipients (.csv, .tsv, .xlsx or .json)")
     g.add_argument(
         "--encoding",
         metavar="NAME",
@@ -130,7 +148,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     g.add_argument(
         "--max-size",
-        type=float,
+        type=_number(float, 0),
         default=25.0,
         metavar="MB",
         help="largest message allowed, as sent, in MB of 1,000,000 bytes (default 25; 0 for no limit)",
@@ -218,12 +236,66 @@ def build_parser() -> argparse.ArgumentParser:
     g = p.add_argument_group("sending")
     g.add_argument("--send", action="store_true", help="send for real (otherwise dry run); needs --log or --no-log")
     g.add_argument("-y", "--yes", action="store_true", help="do not ask for confirmation before sending")
-    g.add_argument("--service", choices=sorted(PRESETS), help="provider preset")
+    g.add_argument(
+        "--service", metavar="NAME", help=f"provider preset: {', '.join(sorted(PRESETS))}, or ses:REGION for Amazon SES"
+    )
     g.add_argument("--host", help="SMTP host (instead of --service)")
-    g.add_argument("--port", type=int, help="SMTP port (default 587; 465 with --security ssl, 25 with --security none)")
-    g.add_argument("--security", choices=["ssl", "starttls", "none"], default="starttls")
-    g.add_argument("--username", help="SMTP login (default: the --from address)")
+    g.add_argument(
+        "--port",
+        type=_number(int, 1, 65535),
+        help="SMTP port (default 587; 465 with --security ssl, 25 with --security none)",
+    )
+    g.add_argument(
+        "--security",
+        choices=["ssl", "starttls", "none"],
+        help="encryption: ssl (TLS from the start), starttls, or none for a trusted relay without a login "
+        "(default starttls, or ssl with --port 465)",
+    )
+    g.add_argument("--username", help="SMTP login (default: the address in --from, or in the template's From)")
     g.add_argument("--no-auth", action="store_true", help="do not log in (e.g. an internal relay on port 25)")
+    g.add_argument("--password-file", metavar="FILE", help="read the SMTP password from the first line of FILE")
+    g.add_argument(
+        "--password-command",
+        metavar="CMD",
+        help="run this shell command and use the first line it prints as the SMTP password, e.g. 'pass show smtp'",
+    )
+    g.add_argument(
+        "--oauth2-token-command",
+        metavar="CMD",
+        help="log in with an OAuth2 token (XOAUTH2) that this shell command prints; run for every connection",
+    )
+    g.add_argument("--ca-file", metavar="FILE", help="also trust the certificate authorities in this PEM file")
+    g.add_argument("--dkim-key", metavar="FILE", help="sign messages with this DKIM private key (PEM)")
+    g.add_argument("--dkim-selector", metavar="NAME", help="with --dkim-key, the selector the public key is under")
+    g.add_argument("--dkim-domain", metavar="DOMAIN", help="with --dkim-key, the domain that signs")
+    g.add_argument(
+        "--timeout",
+        type=_number(float, 0, above=True),
+        default=30.0,
+        metavar="SECONDS",
+        help="how long to wait for the server to connect or answer (default 30)",
+    )
+    g.add_argument(
+        "--retries",
+        type=_number(int, 0),
+        default=3,
+        metavar="N",
+        help="tries after a temporary failure of one message (default 3)",
+    )
+    g.add_argument(
+        "--check", action="store_true", help="connect, start TLS and log in, then stop: a test of the server settings"
+    )
+    g.add_argument(
+        "--test-to",
+        action="append",
+        metavar="ADDRESS",
+        help="send the first message of each template to ADDRESS only, marked [TEST], and stop; repeatable",
+    )
+    g.add_argument(
+        "--smtp-debug",
+        action="store_true",
+        help="print the conversation with the server, without passwords and message contents",
+    )
     g.add_argument("--log", metavar="FILE", help="JSON Lines send log (audit trail); required with --send")
     g.add_argument(
         "--no-log",
@@ -236,23 +308,25 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="with --resume, send again to addresses --log records as bounced (unknown user, disabled mailbox)",
     )
-    g.add_argument("--limit", type=int, metavar="N", help="attempt at most N messages this run (failed ones count)")
+    g.add_argument(
+        "--limit", type=_number(int, 0), metavar="N", help="attempt at most N messages this run (failed ones count)"
+    )
     g.add_argument(
         "--daily-limit",
-        type=int,
+        type=_number(int, 0),
         metavar="N",
         help="send to at most N recipients (To, Cc and Bcc) in any 24 hours, counted from --log",
     )
     g.add_argument(
         "--max-failures",
-        type=int,
+        type=_number(int, 0),
         default=5,
         metavar="N",
         help="stop after N failed messages in a row, not counting unknown or full mailboxes (default 5; 0 never stops)",
     )
     g.add_argument(
         "--rate",
-        type=float,
+        type=_number(float, 0),
         default=20.0,
         metavar="PER_MIN",
         help="maximum messages per minute (default 20; 0 for no limit)",
@@ -262,25 +336,63 @@ def build_parser() -> argparse.ArgumentParser:
     g.add_argument(
         "--output-dir",
         metavar="DIR",
-        help="save every message as a .eml file (replacing the last dry run's files there)",
+        help="save every message as .eml, and as .html for a browser with a list of them all (replacing the last "
+        "dry run's files there)",
     )
-    g.add_argument("--preview", type=int, default=1, metavar="N", help="print the first N messages (default 1)")
+    g.add_argument(
+        "--preview",
+        type=_number(int, 0),
+        metavar="N",
+        help="print the first N messages (default: the first of each template)",
+    )
+
+    g = p.add_argument_group("general")
+    g.add_argument(
+        "--config",
+        metavar="FILE",
+        help=f"settings file with the server, login and rate (default: {default_path()} when it exists)",
+    )
+    g.add_argument("-q", "--quiet", action="store_true", help="print problems and totals, not each message")
+    g.add_argument("-v", "--verbose", action="store_true", help="also print retries, and details of unexpected errors")
     return p
 
 
-def _transport(args: argparse.Namespace) -> SMTPTransport:
-    username = None if args.no_auth else (args.username or parseaddr(args.sender or "")[1] or None)
-    password = os.environ.get(PASSWORD_ENV)
-    if password is None and username:
-        password = getpass.getpass(f"SMTP password for {username}: ")
-    if args.service:
-        config = SMTPConfig.from_service(args.service, username, password)
-    elif args.host:
-        port = args.port or {"ssl": 465, "starttls": 587, "none": 25}[args.security]
-        config = SMTPConfig(args.host, port, args.security, username, password)
-    else:  # pragma: no cover - rejected in main() before anything happens
-        raise ValueError("--send needs --service or --host")
-    return SMTPTransport(config)
+def _transport(args: argparse.Namespace, server: _Server) -> SMTPTransport:
+    """The connection settings with the password or token, which is read or asked for here."""
+    password: str | None = None
+    token: Callable[[], str] | None = None
+    if server.login is not None:
+        if args.oauth2_token_command:
+
+            def token() -> str:
+                return run_secret_command(args.oauth2_token_command, "--oauth2-token-command")
+
+        elif args.password_file:
+            password, note = read_secret_file(args.password_file)
+            if note:
+                say(f"warning: {note}", file=sys.stderr)
+        elif args.password_command:
+            password = run_secret_command(args.password_command, "--password-command")
+        else:
+            password = os.environ.get(PASSWORD_ENV)
+            if password is None:
+                password = getpass.getpass(f"SMTP password for {server.login}: ")
+    config = SMTPConfig(
+        server.host,
+        server.port,
+        server.security,
+        server.login,
+        Secret(password) if password is not None else None,
+        timeout=args.timeout,
+        oauth2_token=token,
+        ca_file=args.ca_file,
+    )
+    return SMTPTransport(
+        config,
+        max_retries=args.retries,
+        dkim=DKIMConfig(args.dkim_selector, args.dkim_domain, args.dkim_key) if args.dkim_key else None,
+        debug=(lambda line: say(line, file=sys.stderr)) if args.smtp_debug else None,
+    )
 
 
 def _header_options(values: Sequence[str]) -> dict[str, str]:
@@ -297,8 +409,8 @@ def _header_options(values: Sequence[str]) -> dict[str, str]:
 
 def _print_progress(result: Result, *, show_variant: bool = False) -> None:
     extra = f" [{result.variant}]" if show_variant and result.variant else ""
-    detail = f" ({result.detail})" if result.detail else ""
-    print(f"{result.status:>9}  {result.to}{extra}{detail}")
+    detail = f" ({one_line(result.detail)})" if result.detail else ""
+    say(f"{result.status:>9}  {one_line(result.to)}{extra}{detail}")
 
 
 def _template_option(value: str) -> tuple[str | None, str]:
@@ -347,7 +459,7 @@ def _bounces_main(argv: Sequence[str]) -> int:
             raise DataError(f"--output needs a .txt file, got {path}")
         known = load_address_list(path) if path is not None and path.exists() else set()
         lines = [
-            f"{address}  # {_printable(b.detail or b.status)[:120]}\n"
+            f"{address}  # {one_line(b.detail or b.status)[:120]}\n"
             for address, b in sorted(hard.items())
             if address not in known
         ]
@@ -362,21 +474,191 @@ def _bounces_main(argv: Sequence[str]) -> int:
         else:
             notes.append(f"nothing new for {path}")
     except (DataError, OSError) as exc:
-        print(f"error: {exc}", file=sys.stderr)
+        say(f"error: {exc}", file=sys.stderr)
         return 2
-    print("; ".join(notes), file=sys.stderr)
+    say("; ".join(notes), file=sys.stderr)
     return 0
 
 
-def _printable(text: str) -> str:
-    """``text`` with control, bidirectional and other invisible characters shown as escapes."""
-    return "".join(
-        c if unicodedata.category(c) not in ("Cc", "Cf", "Cs", "Zl", "Zp") else c.encode("unicode_escape").decode()
-        for c in text
+def _report_main(argv: Sequence[str]) -> int:
+    """``email-merge report``: who was sent what, from a send log."""
+    p = argparse.ArgumentParser(
+        prog="email-merge report", description="Show each person in a send log with their latest status."
     )
+    p.add_argument("log", metavar="LOG", help="send log (.jsonl) of an earlier run")
+    p.add_argument("-o", "--output", metavar="FILE", help="write the table to this CSV file, which opens in Excel")
+    p.add_argument("--status", metavar="LIST", help=f"only these statuses, comma-separated: {', '.join(LOG_STATUSES)}")
+    args = p.parse_args(argv)
+    wanted = [w.strip() for w in args.status.split(",")] if args.status is not None else list(LOG_STATUSES)
+    if unknown := [w for w in wanted if w not in LOG_STATUSES]:
+        p.error(f"--status takes {', '.join(LOG_STATUSES)}, separated by commas; got {', '.join(unknown)}")
+    if args.output and _same_file(args.output, args.log):
+        p.error("--output names the log itself")
+    try:
+        rows = [row for row in log_table(args.log) if args.status is None or row["status"] in wanted]
+        if args.output:
+            write_table(args.output, REPORT_COLUMNS, rows)
+    except (DataError, OSError) as exc:
+        say(f"error: {exc}", file=sys.stderr)
+        return 2
+    if not args.output:
+        for row in rows:
+            say(f"{row['status']:>9}  {row['address']}" + (f"  ({one_line(row['detail'])})" if row["detail"] else ""))
+    counts = {status: sum(row["status"] == status for row in rows) for status in wanted}
+    listed = ", ".join(f"{status}: {n}" for status, n in counts.items() if n) or "no messages"
+    say(f"{listed}" + (f"; written to {args.output}" if args.output else ""), file=sys.stderr)
+    return 0
 
 
-_COMMANDS = {"bounces": _bounces_main}
+def _init_main(argv: Sequence[str]) -> int:
+    """``email-merge init``: starter files."""
+    p = argparse.ArgumentParser(
+        prog="email-merge init", description="Write a sample template, recipient file and settings file to a folder."
+    )
+    p.add_argument("folder", metavar="DIR", help="folder for the files; created when missing, never overwritten")
+    folder = Path(p.parse_args(argv).folder)
+    try:
+        paths = write_starter(folder)
+    except (SettingsError, OSError) as exc:
+        say(f"error: {exc}", file=sys.stderr)
+        return 2
+    for path in paths:
+        say(f"wrote {path}")
+    words = ["email-merge", "-t", str(paths[0]), "-d", str(paths[1]), "--config", str(paths[2])]
+    say(f"Edit them, then preview the messages (nothing is sent):\n  {_shell_line(words)}")
+    return 0
+
+
+_COMMANDS = {"bounces": _bounces_main, "report": _report_main, "init": _init_main}
+
+
+def _number(kind: type, low: float, high: float = math.inf, *, above: bool = False) -> Callable[[str], Any]:
+    """An argparse type for a number from ``low`` (or above it) to ``high``."""
+
+    def convert(text: str) -> Any:
+        try:
+            value = kind(text)
+        except ValueError:
+            value = math.nan
+        if not (low < value if above else low <= value) or value > high or value == math.inf:
+            limits = (
+                f"above {low:g}" if above else f"of {low:g} or more" if high == math.inf else f"{low:g} to {high:g}"
+            )
+            noun = "a whole number" if kind is int else "a number"
+            raise argparse.ArgumentTypeError(f"needs {noun} {limits}, got {text!r}")
+        return value
+
+    return convert
+
+
+@dataclass(frozen=True)
+class _Server:
+    """Where and how to connect, settled from --service, --host, --port and --security."""
+
+    host: str
+    port: int
+    security: str
+    login: str | None  # None: no login
+
+    def __str__(self) -> str:
+        security = {"ssl": "TLS", "starttls": "STARTTLS", "none": "not encrypted"}[self.security]
+        return f"{self.host}:{self.port} ({security}), " + (f"login {self.login}" if self.login else "no login")
+
+
+def _server(args: argparse.Namespace, templates: Sequence[Template]) -> _Server:
+    """The server the options name.
+
+    An explicit --port or --security wins over the preset of --service.
+
+    Raises:
+        SettingsError: the options contradict each other, or no login name is known.
+    """
+    if args.service and args.host:
+        raise SettingsError("give --service or --host, not both")
+    if args.service:
+        preset = SMTPConfig.from_service(args.service)
+        host, port, security = preset.host, preset.port, preset.security
+        if args.security and args.security != security:
+            security, port = args.security, _PORTS[args.security]
+        port = args.port or port
+    else:
+        host = args.host
+        security = args.security or ("ssl" if args.port == 465 else "starttls")
+        port = args.port or _PORTS[security]
+    if args.no_auth or security == "none":
+        if args.username or args.password_file or args.password_command or args.oauth2_token_command:
+            why = "--no-auth" if args.no_auth else "--security none, which never sends a password"
+            raise SettingsError(f"a user name or password source is given together with {why}")
+        return _Server(host, port, security, None)
+    login = args.username
+    service = (args.service or "").lower().partition(":")[0]
+    if not login and service == "sendgrid":
+        login = "apikey"
+    elif not login and service in SERVICE_LOGINS:
+        raise SettingsError(f"--service {args.service} needs --username: {SERVICE_LOGINS[service]}")
+    elif not login:
+        for value in [args.sender, *(template.headers.get("From") for template in templates)]:
+            address = _parse_mailbox(value)[0] if value and not placeholders(value) else None
+            if address is not None:
+                login = address.addr_spec
+                break
+        else:
+            raise SettingsError("no login name: give --username (or --from), or --no-auth for a server without a login")
+    return _Server(host, port, security, login)
+
+
+_PORTS = {"ssl": 465, "starttls": 587, "none": 25}
+
+
+def _interactive() -> bool:
+    try:
+        return sys.stdin is not None and sys.stdin.isatty()
+    except ValueError:  # closed
+        return False
+
+
+def _check_secrets(args: argparse.Namespace, server: _Server) -> None:
+    """Refuse, before any work, a run that would stop to ask for a password with nobody there."""
+    given = [
+        f"--{name.replace('_', '-')}"
+        for name in ("password_file", "password_command", "oauth2_token_command")
+        if getattr(args, name)
+    ]
+    if len(given) > 1:
+        raise SettingsError(f"give one of {' and '.join(given)}, not {len(given)}")
+    if server.login is None:
+        if os.environ.get(PASSWORD_ENV):
+            say(f"warning: {PASSWORD_ENV} is set but not used: this server gets no login", file=sys.stderr)
+    elif not given and os.environ.get(PASSWORD_ENV) is None and not _interactive():
+        raise SettingsError(
+            f"no password, and no terminal to ask for it: set {PASSWORD_ENV}, or use --password-file or "
+            "--password-command (--no-auth for a server without a login)"
+        )
+
+
+def _check_paths(args: argparse.Namespace) -> None:
+    """Refuse to write a log or table over a file the run reads."""
+    inputs = [("--data", args.data), *(("--html", path) for path in args.html or [])]
+    inputs += [("--template", _template_option(value)[1]) for value in args.template]
+    inputs += [("--attach", path) for path in args.attach]
+    lists = [("--exclude", path) for path in args.exclude or []]
+    lists += [("--only-sent-in", path) for path in args.only_sent_in or []]
+    outputs = [("--log", args.log, inputs), ("--assignments", args.assignments, [*inputs, *lists, ("--log", args.log)])]
+    for option, output, sources in outputs:
+        for name, source in sources:
+            if output and source and _same_file(output, source):
+                raise SettingsError(f"{option} and {name} name the same file, {output}, which would be overwritten")
+
+
+def _same_file(a: str, b: str) -> bool:
+    try:
+        return os.path.samefile(a, b)
+    except OSError:  # one of them does not exist
+        return os.path.normcase(os.path.realpath(a)) == os.path.normcase(os.path.realpath(b))
+
+
+def _shell_line(words: Sequence[str]) -> str:
+    return subprocess.list2cmdline(words) if sys.platform == "win32" else shlex.join(words)
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -385,8 +667,28 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _COMMANDS[words[0]](words[1:])
     parser = build_parser()
     args = parser.parse_args(argv)
-    if args.send and not (args.service or args.host):
-        parser.error("--send needs --service or --host")
+    settings = None
+    try:
+        settings = apply_settings(parser, args, words)
+    except SettingsError as exc:
+        parser.error(str(exc))
+    if settings is not None:
+        args = parser.parse_args(argv)
+    connects = args.send or args.check or args.test_to
+    missing = [name for name, value in (("-t/--template", args.template), ("-d/--data", args.data)) if not value]
+    if missing and not args.check:
+        parser.error(f"the following arguments are required: {', '.join(missing)}")
+    if args.send and args.test_to:
+        parser.error("--test-to sends only a test; run again with --send for the real messages")
+    if args.quiet and args.verbose:
+        parser.error("--quiet and --verbose cannot be used together")
+    if connects and not (args.service or args.host):
+        parser.error(f"--{'send' if args.send else 'check' if args.check else 'test-to'} needs --service or --host")
+    if len({bool(args.dkim_key), bool(args.dkim_selector), bool(args.dkim_domain)}) > 1:
+        parser.error("--dkim-key, --dkim-selector and --dkim-domain are used together")
+    for address in args.test_to or []:
+        if not is_valid_address(address):
+            parser.error(f"--test-to {address!r} is not a valid address")
     if args.log and args.no_log:
         parser.error("--log and --no-log cannot be used together")
     if args.send and not args.log and not args.no_log:
@@ -400,12 +702,6 @@ def main(argv: Sequence[str] | None = None) -> int:
         parser.error("--retry-bounced needs --resume: only a resumed run skips bounced addresses")
     if args.daily_limit is not None and not args.log:
         parser.error("--daily-limit needs --log: the log is where the last 24 hours are counted")
-    if args.daily_limit is not None and args.daily_limit < 0:
-        parser.error("--daily-limit must be 0 or more")
-    if args.max_failures < 0:
-        parser.error("--max-failures must be 0 (never stop) or more")
-    if args.max_size < 0:
-        parser.error("--max-size must be 0 (no limit) or more")
     statuses = None
     if args.exclude_status is not None:
         statuses = [s.strip() for s in args.exclude_status.split(",") if s.strip()]
@@ -433,9 +729,19 @@ def main(argv: Sequence[str] | None = None) -> int:
             if arm.strip() in variant_map:
                 parser.error(f"--variant-map gives arm {arm.strip()!r} twice")
             variant_map[arm.strip()] = template.strip()
+    if not args.check:
+        try:
+            _check_paths(args)
+        except SettingsError as exc:
+            parser.error(str(exc))
     sending = False
     stop = _StopOnSignal()
+    handler = _log_to_stderr() if args.verbose else None
     try:
+        if settings is not None and not args.quiet:
+            say(f"Settings from {settings}")
+        if args.check:
+            return _check(args)
         if args.html and len(args.html) != len(args.template):
             raise TemplateError("give --html once for each --template (same order)")
         htmls = args.html or [None] * len(args.template)
@@ -443,6 +749,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             load_template(path, html_path=h, name=name)
             for (name, path), h in zip(map(_template_option, args.template), htmls, strict=True)
         ]
+        server = None
+        if connects:  # checked before any work, so a missing password does not surface after the preview
+            server = _server(args, templates)
+            _check_secrets(args, server)
         several = len(templates) > 1 or bool(args.holdout_weight)  # show each result's arm
         weights = [w.strip() for w in args.weights.split(",")] if args.weights else None
         # Loaded once, so what is sent is what the preview showed even if the file changes meanwhile.
@@ -485,7 +795,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         # Always validate with a dry run first; it is also what --send confirms.
         preview = mail_merge(templates, people, dry_run=True, output_dir=args.output_dir, **common)
-        _show_preview(preview, args.preview)
+        _show_preview(preview, 0 if args.quiet and args.preview is None else args.preview)
         source = None
         if args.variant_field:
             source = f"--variant-field {args.variant_field}"
@@ -493,30 +803,34 @@ def main(argv: Sequence[str] | None = None) -> int:
             source = f"--variants-from {args.variants_from}"
         arms = [] if args.variants_from else [t.name for t in templates] + (["holdout"] if args.holdout_weight else [])
         for line in _assignment_lines(preview, arms, args.strata or [], source):
-            print(line)
+            say(line)
         if preview.skipped:
-            print(_skipped_line(preview))
+            say(_skipped_line(preview))
         if preview.filtered:
-            print(_filtered_line(preview, args.where))
+            say(_filtered_line(preview, args.where))
         if args.log:
             _show_log(Path(args.log))
-        if not args.send:
+        if args.test_to and server is not None:
+            return _send_tests(args, preview, server)
+        if not args.send or server is None:
             skipped = f", {preview.skipped} skipped" if preview.skipped else ""
             ready = preview.count("dry_run")
-            print(f"\nDry run: {ready} message(s) ready{skipped}. Nothing was sent; add --send to deliver.")
+            say(f"\nDry run: {ready} message(s) ready{skipped}. Nothing was sent; add --send to deliver.")
             if args.output_dir:
-                print(f"Messages saved as .eml files in {args.output_dir}")
+                say(f"Messages saved in {args.output_dir}; open {DryRunTransport.INDEX} there to see them all")
             return 0
         to_send = preview.count("dry_run")
         if not to_send:
-            print(f"\nNothing to send: {preview.summary()}{_skip_reasons(preview)}.")
+            say(f"\nNothing to send: {preview.summary()}{_skip_reasons(preview)}.")
             return 0
-        if not args.yes and input(f"\nSend {to_send} message(s)? Type 'yes' to continue: ").strip() != "yes":
-            print("Aborted; nothing was sent.")
+        for line in _plan_lines(preview, server, args.rate):
+            say(line)
+        if not args.yes and not _confirmed(f"\nSend {to_send} message(s)? Type 'yes' to continue: "):
+            say("Aborted; nothing was sent.")
             return 1
-        interval = 60.0 / args.rate if args.rate and args.rate > 0 else 0.0
+        interval = 60.0 / args.rate if args.rate else 0.0
         total = len(preview.results)
-        transport = _transport(args)
+        transport = _transport(args, server)
         sending = True
         with stop:
             report = mail_merge(
@@ -525,62 +839,162 @@ def main(argv: Sequence[str] | None = None) -> int:
                 dry_run=False,
                 transport=transport,
                 min_interval=interval,
-                progress=lambda result: _print_progress(result, show_variant=several),
+                progress=lambda result: (
+                    None
+                    if args.quiet and result.status in ("sent", "skipped")
+                    else _print_progress(result, show_variant=several)
+                ),
                 max_consecutive_failures=args.max_failures,
                 should_stop=stop,
                 **common,
             )
-        print(f"\nDone: {report.summary()}.")
+        say(f"\nDone: {report.summary()}.")
         if report.skipped:
-            print(_skipped_line(report))
+            say(_skipped_line(report))
         if report.filtered:
-            print(_filtered_line(report, args.where))
+            say(_filtered_line(report, args.where))
         if report.uncertain:
             kept = "They are logged as 'uncertain', and --resume will not send them again." if args.log else ""
-            print(
+            say(
                 f"{report.uncertain} message(s) may or may not have arrived (the connection dropped after "
                 f"sending). {kept}".rstrip(),
                 file=sys.stderr,
             )
         if report.bounced:
-            print(
+            say(
                 f"{report.bounced} address(es) bounced: the server says the mailbox does not exist or is "
                 "disabled. --resume skips them; remove them from your list.",
                 file=sys.stderr,
             )
         return 1 if report.failed or report.bounced or report.uncertain else 0
     except DataError as exc:
-        print(f"error: {exc}", file=sys.stderr)
+        say(f"error: {exc}", file=sys.stderr)
         return 2
     except RunStoppedError as exc:
         name = signal.Signals(stop.signum).name if stop.signum is not None else "request"
         results = exc.report.results if exc.report is not None else []
         if not results:
-            print(f"Stopped by {name}. Nothing was sent.", file=sys.stderr)
+            say(f"Stopped by {name}. Nothing was sent.", file=sys.stderr)
         else:
             summary = exc.report.summary() if exc.report is not None else ""
-            print(f"Stopped by {name} after {len(results)} of {total} recipient(s): {summary}.", file=sys.stderr)
-            print(_resume_command(args, argv), file=sys.stderr)
+            say(f"Stopped by {name} after {len(results)} of {total} recipient(s): {summary}.", file=sys.stderr)
+            say(_resume_command(args, argv), file=sys.stderr)
         return _exit_code(stop.signum)
     except FatalSendError as exc:
-        print(f"error: {exc}", file=sys.stderr)
+        say(f"error: {exc}", file=sys.stderr)
         if sending and exc.report is not None and not exc.report.results:
-            print("Nothing was sent.", file=sys.stderr)  # it stopped while connecting or checking sizes
+            say("Nothing was sent.", file=sys.stderr)  # it stopped while connecting or checking sizes
         elif sending:
             if exc.report is not None:
                 done = len(exc.report.results)
-                print(f"Stopped after {done} of {total} recipient(s): {exc.report.summary()}.", file=sys.stderr)
-            print(_resume_advice(args), file=sys.stderr)
+                say(f"Stopped after {done} of {total} recipient(s): {exc.report.summary()}.", file=sys.stderr)
+            say(_resume_advice(args), file=sys.stderr)
         return 2
-    except (TemplateError, ValueError) as exc:
-        print(f"error: {exc}", file=sys.stderr)
+    except (EmailMergeError, ValueError, OSError) as exc:
+        say(f"error: {exc}", file=sys.stderr)
+        if sending:
+            say(_resume_advice(args), file=sys.stderr)
         return 2
     except KeyboardInterrupt:
         if sending:
-            print(f"\nInterrupted. {_resume_command(args, argv)}", file=sys.stderr)
+            say(f"\nInterrupted. {_resume_command(args, argv)}", file=sys.stderr)
         else:
-            print("\nInterrupted; nothing was sent.", file=sys.stderr)
+            say("\nInterrupted; nothing was sent.", file=sys.stderr)
         return 130
+    except Exception as exc:  # noqa: BLE001 - a defect in this program; say what the user can do
+        say(f"unexpected error: {type(exc).__name__}: {one_line(str(exc))}", file=sys.stderr)
+        if sending:
+            say(_resume_advice(args), file=sys.stderr)
+        if args.verbose:
+            say(traceback.format_exc(), file=sys.stderr)
+        else:
+            say("Add --verbose for the details to put in a bug report.", file=sys.stderr)
+        return 3
+    finally:
+        if handler is not None:
+            logging.getLogger(_TRANSPORT_LOGGER).removeHandler(handler)
+
+
+_TRANSPORT_LOGGER = "email_merge_tool.transport"  # retries; what the others log is printed already
+
+
+def _log_to_stderr() -> logging.Handler:
+    handler = logging.StreamHandler()
+    handler.setFormatter(logging.Formatter("%(asctime)s %(message)s", "%H:%M:%S"))
+    logging.getLogger(_TRANSPORT_LOGGER).addHandler(handler)
+    return handler
+
+
+def _confirmed(prompt: str) -> bool:
+    try:
+        return input(prompt).strip() == "yes"
+    except EOFError:
+        raise SettingsError("no terminal to confirm on; add --yes to send without asking") from None
+
+
+def _check(args: argparse.Namespace) -> int:
+    """--check: connect and log in, and send nothing."""
+    templates = [load_template(_template_option(value)[1]) for value in args.template or []]
+    server = _server(args, templates)
+    _check_secrets(args, server)
+    transport = _transport(args, server)
+    transport.open()
+    limit = transport.size_limit
+    transport.close()
+    say(f"OK: {server}" + (f"; accepts messages up to {limit / 1_000_000:.0f} MB" if limit else ""))
+    say("Nothing was sent. The server can still refuse a sender or recipient; try --test-to with your own address.")
+    return 0
+
+
+def _send_tests(args: argparse.Namespace, preview: MergeReport, server: _Server) -> int:
+    """--test-to: the first message of each template, to the test addresses only."""
+    if not preview.messages:
+        say("\nNo message to test: every row is skipped.")
+        return 0
+    count = len({r.variant for r in preview.results if r.status == "dry_run"}) * len(args.test_to)
+    say(f"\nServer: {server}")
+    if not args.yes and not _confirmed(
+        f"Send {count} test message(s) to {', '.join(args.test_to)}? Type 'yes' to continue: "
+    ):
+        say("Aborted; nothing was sent.")
+        return 1
+    results = send_test(preview, _transport(args, server), args.test_to)
+    for result in results:
+        _print_progress(result, show_variant=True)
+    say("Test sent to these addresses only, and not logged. Links in it are those of the first recipient.")
+    return 0 if all(r.status == "sent" for r in results) else 1
+
+
+def _plan_lines(preview: MergeReport, server: _Server, rate: float) -> list[str]:
+    """What is about to happen, shown before the confirmation."""
+    ready = [r for r in preview.results if r.status == "dry_run"]
+    counts: dict[str, int] = {}
+    for result in ready:
+        counts[result.variant or ""] = counts.get(result.variant or "", 0) + 1
+    names = f" ({', '.join(f'{name}: {n}' for name, n in counts.items())})" if len(counts) > 1 else ""
+    pages = sum(m.get_body(("html",)) is not None for m in preview.messages)
+    files = sum(1 for m in preview.messages for _ in m.iter_attachments())
+    sizes = [len(p.get_payload(decode=True) or b"") for m in preview.messages for p in m.iter_attachments()]
+    senders = sorted({str(m["From"]) for m in preview.messages})
+    more = f" and {len(senders) - 3} more" if len(senders) > 3 else ""
+    lines = [
+        "",
+        f"Messages: {len(ready)}{names}",
+        f"From:     {', '.join(senders[:3])}{more}",
+        f"Server:   {server}",
+        "Format:   " + ("text" if not pages else "HTML and text" if pages == len(ready) else f"{pages} with HTML"),
+    ]
+    if files:
+        lines.append(f"Attached: {files} file(s), {sum(sizes) / 1_000_000:.1f} MB in all")
+    if rate:
+        minutes = len(ready) / rate
+        lines.append(
+            f"Time:     about {minutes:.0f} min at {rate:g} per minute" if minutes >= 1 else "Time:     under 1 min"
+        )
+    warnings = sum(i.severity == "warning" for i in preview.issues)
+    if warnings:
+        lines.append(f"Warnings: {warnings}, listed above")
+    return lines
 
 
 def _skip_reasons(report: MergeReport) -> str:
@@ -661,8 +1075,7 @@ def _resume_command(args: argparse.Namespace, argv: Sequence[str] | None) -> str
     if "--resume" not in words:
         words.append("--resume")
     words.insert(0, "email-merge")
-    line = subprocess.list2cmdline(words) if sys.platform == "win32" else shlex.join(words)
-    return f"To continue, run the same command with --resume:\n  {line}"
+    return f"To continue, run the same command with --resume:\n  {_shell_line(words)}"
 
 
 def _resume_advice(args: argparse.Namespace) -> str:
@@ -674,29 +1087,36 @@ def _resume_advice(args: argparse.Namespace) -> str:
 def _show_log(path: Path) -> None:
     resolved = path.resolve()
     if not resolved.exists():
-        print(f"Send log: {resolved} (new file)")
+        say(f"Send log: {resolved} (new file)")
     else:
         state = _scan(resolved)
         also = f", {len(state.bounced)} as bounced" if state.bounced else ""
-        print(f"Send log: {resolved} ({len(state.delivered)} address(es) recorded as sent or uncertain{also})")
+        say(f"Send log: {resolved} ({len(state.delivered)} address(es) recorded as sent or uncertain{also})")
 
 
-def _show_preview(report: MergeReport, count: int) -> None:
+def _show_preview(report: MergeReport, count: int | None) -> None:
+    """The warnings, and the first ``count`` messages, or with None the first of each template."""
     for issue in report.issues:
-        print(issue, file=sys.stderr)
-    for message in report.messages[:count]:
-        print("-" * 72)
+        say(issue, file=sys.stderr)
+    shown_messages = report.messages[:count]
+    if count is None:
+        first: dict[str | None, EmailMessage] = {}
+        for result, message in zip((r for r in report.results if r.status == "dry_run"), report.messages, strict=False):
+            first.setdefault(result.variant, message)
+        shown_messages = list(first.values())
+    for message in shown_messages:
+        say("-" * 72)
         for name in ("From", "Sender", "To", "Cc", "Bcc", "Reply-To", "Subject", "List-Unsubscribe"):
             if message[name]:
-                print(f"{name}: {message[name]}")
-        print()
+                say(f"{name}: {message[name]}")
+        say()
         body = message.get_body(("plain",))
-        print(body.get_content() if body is not None else "")
+        say(body.get_content() if body is not None else "")
         html = message.get_body(("html",))
         if html is not None:
             images = sum(part.get_content_maintype() == "image" for part in message.walk() if part["Content-ID"])
             shown = f", {images} inline image(s)" if images else ""
-            print(f"(HTML part: {len(html.get_content().encode('utf-8')) / 1000:.1f} KB{shown})")
+            say(f"(HTML part: {len(html.get_content().encode('utf-8')) / 1000:.1f} KB{shown})")
 
 
 def _assignment_lines(

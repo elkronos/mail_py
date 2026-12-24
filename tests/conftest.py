@@ -110,6 +110,13 @@ def no_hostname_lookup(monkeypatch):
     monkeypatch.setattr("socket.getfqdn", lambda name="": "localhost.localdomain")
 
 
+@pytest.fixture(autouse=True)
+def no_settings_file(monkeypatch, tmp_path_factory):
+    # The command line reads a settings file from the user's own folder.
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path_factory.getbasetemp() / "no-settings"))
+    monkeypatch.setenv("APPDATA", str(tmp_path_factory.getbasetemp() / "no-settings"))
+
+
 @pytest.fixture
 def fake_smtp(monkeypatch):
     FakeSMTP.instances = []

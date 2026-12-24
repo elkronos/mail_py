@@ -51,10 +51,20 @@ Without `--send`, the command validates everything, prints the first message
 | `--variant-map ARM=TEMPLATE` | With `--variants-from`, send the table's arm ARM the template TEMPLATE (the template's file name without its suffix); `ARM=` sends that arm nothing in this run. Give one for every arm of the table. Repeatable. |
 | `--send` | Send for real. Requires `--log FILE` or `--no-log`. |
 | `-y, --yes` | Skip the confirmation prompt. |
-| `--service NAME` | `gmail`, `outlook` or `office365`. |
+| `--service NAME` | A [provider preset](guide/sending.md#providers): `gmail`, `outlook`, `office365`, `brevo`, `mailgun`, `mailgun-eu`, `postmark`, `sendgrid`, or `ses:REGION`. `--port` and `--security` replace the preset's. |
 | `--host`, `--port`, `--security` | A custom SMTP server. `--security` is `ssl`, `starttls` (default) or `none`. The port defaults to 587, or 465 with `ssl` and 25 with `none`. |
-| `--username` | SMTP login (default: the `--from` address). |
+| `--username` | SMTP login (default: the address in `--from`, or in the template's `From`). Sending services need their own. |
 | `--no-auth` | Don't log in (for example, an internal relay). |
+| `--password-file FILE` | Read the SMTP password from the first line of FILE. |
+| `--password-command CMD` | Run this shell command and use the first line it prints as the password. |
+| `--oauth2-token-command CMD` | Log in with the [OAuth2 token](guide/sending.md#oauth2-tokens) this shell command prints. It runs for every connection. |
+| `--ca-file FILE` | Also trust the certificate authorities in this PEM file. |
+| `--dkim-key FILE`, `--dkim-selector NAME`, `--dkim-domain DOMAIN` | [Sign messages](guide/sending.md#dkim-signatures) with this private key (needs the `dkim` extra). Used together. |
+| `--timeout SECONDS` | How long to wait for the server to connect or answer (default 30). |
+| `--retries N` | Tries after a temporary failure of one message (default 3). |
+| `--check` | Connect, start TLS and log in, then stop. Needs no template or data. |
+| `--test-to ADDRESS` | Send the first message of each template to ADDRESS only, marked `[TEST]`, and stop. Repeatable. See [Test first](#test-first). |
+| `--smtp-debug` | Print the conversation with the server, without passwords and message contents. It shows addresses. |
 | `--log FILE` | JSON Lines send log. Required with `--send`. If the file already records sent messages, the run is refused unless you add `--resume`. |
 | `--no-log` | Send without a log. An interrupted run then cannot be resumed, and a repeated run is not refused. |
 | `--resume` | Skip addresses the log records as `sent`, `uncertain` or `bounced`. Needs `--log`; the log must exist and belong to this mailing. |
@@ -63,12 +73,100 @@ Without `--send`, the command validates everything, prints the first message
 | `--daily-limit N` | Send to at most N recipients in any 24 hours, counting `To`, `Cc` and `Bcc` of the messages `--log` records in the last 24 hours. Rows that don't fit wait for a later run. Needs `--log`. |
 | `--max-failures N` | Stop after N failed messages in a row (default 5; `0` never stops). Unknown or disabled addresses and full mailboxes don't count, with or without an enhanced status code (`5.1.1`, `5.2.2`, a plain `550 User unknown`). |
 | `--rate PER_MIN` | Maximum send rate (default 20 per minute; `0` for no limit). |
-| `--output-dir DIR` | Dry run: save every message as a `.eml` file. The `.eml` files an earlier dry run wrote to DIR are deleted first; other files are left alone. New files and a new DIR are readable by you only, and a symbolic link in place of a file stops the dry run. |
-| `--preview N` | Dry run: print the first N messages (default 1). |
+| `--output-dir DIR` | Dry run: save every message as a `.eml` file. HTML messages also get an `.html` file for a browser, and `email-merge-index.html` lists them all. The `.eml` files an earlier dry run wrote to DIR are deleted first; other files are left alone. New files and a new DIR are readable by you only, and a symbolic link in place of a file stops the dry run. |
+| `--preview N` | Print the first N messages (default: the first of each template). |
+| `--config FILE` | [Settings file](#settings-file). |
+| `-q, --quiet` | Print problems and totals, not each message. |
+| `-v, --verbose` | Also print retries, and details of unexpected errors. |
 | `--version` | Print the version and exit. |
 
 The SMTP password comes from the `EMAIL_MERGE_PASSWORD` environment variable,
 or an interactive prompt.
+
+## Test first
+
+Three steps before `--send`:
+
+```bash
+# 1. Read the messages: open outbox/email-merge-index.html in a browser
+email-merge -t invite.txt -d people.csv --from me@example.org --output-dir outbox
+
+# 2. Check the server and login; nothing is sent
+email-merge --check --service gmail --username me@example.org
+
+# 3. Send yourself the first message of each template
+email-merge -t invite.txt -d people.csv --service gmail --from me@example.org --test-to me@example.org
+```
+
+A test message goes to the test address only: `Cc` and `Bcc` are left out, and
+so is `List-Unsubscribe`, because its link would unsubscribe the real
+recipient. Links in the body are still that person's, so don't click an
+unsubscribe or survey link in a test. Tests are not written to the log.
+
+## Passwords
+
+The password comes from the first of these that is given: `--password-file`,
+`--password-command`, the variable `EMAIL_MERGE_PASSWORD`, or a prompt. To set
+the variable without leaving the password in your shell's history, have the
+shell ask for it:
+
+```bash
+read -rs EMAIL_MERGE_PASSWORD && export EMAIL_MERGE_PASSWORD
+```
+
+```powershell
+$env:EMAIL_MERGE_PASSWORD = [Net.NetworkCredential]::new("", (Read-Host "Password" -AsSecureString)).Password
+```
+
+A password file should be readable by you only (`chmod 600 FILE`); the run
+warns when it isn't. Without a terminal, as under cron, a run with no password
+stops before doing anything. Add `--yes` there too, since nobody can confirm.
+
+## Settings file
+
+Options you repeat can go in a file, given with `--config FILE` or saved as
+`~/.config/email-merge/config.ini` (`%APPDATA%\email-merge\config.ini` on
+Windows). `email-merge init DIR` writes one to start from.
+
+```ini
+[email-merge]
+from = Lab <lab@example.org>
+service = office365
+password-command = pass show smtp
+rate = 20
+```
+
+It accepts these option names, without the dashes: `from`, `envelope-from`,
+`service`, `host`, `port`, `security`, `username`, `no-auth`,
+`password-file`, `password-command`, `oauth2-token-command`, `ca-file`,
+`dkim-selector`, `dkim-domain`, `dkim-key`, `timeout`, `retries`, `rate`,
+`daily-limit`, `max-failures` and `max-size`. Everything that decides who gets
+mail stays on the command line, and a password in the file is an error.
+Options on the command line win; a `--service` or `--host` there also turns
+off the file's other server and login settings. File paths in it are relative
+to the settings file. The run prints which file it used.
+
+## Command: report
+
+`email-merge report LOG` lists each person in a send log with their latest
+status, and totals.
+
+```bash
+email-merge report log.jsonl --status failed,bounced -o problems.csv
+```
+
+| Argument | Meaning |
+| --- | --- |
+| `LOG` | Send log of an earlier run. |
+| `-o, --output FILE` | Write the table to this CSV file, which opens in Excel. |
+| `--status LIST` | Only these statuses, comma-separated. |
+
+Someone who was sent the message stays `sent` when a later attempt failed.
+
+## Command: init
+
+`email-merge init DIR` writes a sample template, recipient file and settings
+file to a folder. It never replaces a file.
 
 ## Command: bounces
 
@@ -93,6 +191,7 @@ are disabled to a list for `--exclude`. See
 | 0 | Success (a dry run, or every message sent) |
 | 1 | Some messages failed, bounced or are `uncertain`, or you declined the confirmation |
 | 2 | Validation, template or connection error (nothing was sent by this invocation, or it stopped early; it prints how far it got, and the log has the details) |
+| 3 | Unexpected error, a defect in this program; add `--verbose` for the details |
 | 129 | Stopped by SIGHUP (the terminal closed) after the message in flight; re-run with `--resume` |
 | 130 | Stopped with Ctrl-C (SIGINT, or Ctrl-Break on Windows); re-run with `--resume` |
 | 143 | Stopped by SIGTERM (`kill`, a service manager) after the message in flight; re-run with `--resume` |

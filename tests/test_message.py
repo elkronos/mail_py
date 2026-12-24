@@ -570,7 +570,9 @@ def test_dry_run_replaces_only_its_own_earlier_files(people, tmp_path):
     mail_merge(TPL, people, sender=SENDER, output_dir=out)
     assert len(list(out.glob("0000?_*@example.org.eml"))) == 4 + 1
     mail_merge(TPL, people[:2], sender=SENDER, output_dir=out)  # e.g. a reminder after two people replied
-    written = sorted(p.name for p in out.iterdir() if p.name not in keep and p.name != DryRunTransport.MANIFEST)
+    written = sorted(
+        p.name for p in out.iterdir() if p.name not in {*keep, DryRunTransport.MANIFEST, DryRunTransport.INDEX}
+    )
     assert written == ["00001_ann@example.org.eml", "00002_bo@example.org.eml"]
     assert {name: (out / name).read_bytes() for name in keep} == keep
 

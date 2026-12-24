@@ -10,6 +10,8 @@ Everything below can be imported from `email_merge_tool`.
 
 ::: email_merge_tool.Result
 
+::: email_merge_tool.send_test
+
 ## Templates
 
 ::: email_merge_tool.Template
@@ -89,6 +91,8 @@ Everything below can be imported from `email_merge_tool`.
 ## Send log
 
 ::: email_merge_tool.read_log
+
+::: email_merge_tool.log_table
 
 ::: email_merge_tool.sent_addresses
 
