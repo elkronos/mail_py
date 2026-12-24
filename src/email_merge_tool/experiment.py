@@ -1375,6 +1375,9 @@ def _record_status(table: _Table | None, results: Sequence[Any], log_path: str |
             row.status = status
             changed = True
         if changed:
+            if table.path.exists():  # someone may have been erased from it since the run started
+                present = {row.get(table.key, "") for row in read_assignments(table.path)}
+                table.rows = {key: row for key, row in table.rows.items() if row.key in present}
             _save(table)
     except Exception as exc:  # noqa: BLE001 - the run's own outcome or error must reach the caller
         logger.warning("could not record contact status in %s: %s", table.path, exc)

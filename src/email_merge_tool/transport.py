@@ -69,7 +69,7 @@ SERVICE_LOGINS: dict[str, str] = {
     "brevo": "the SMTP login shown under SMTP & API",
     "mailgun": "the SMTP user of your domain, such as postmaster@mg.example.org",
     "mailgun-eu": "the SMTP user of your domain, such as postmaster@mg.example.org",
-    "postmark": "your server API token, which is the password too",
+    "postmark": "your server API token, the same as the password",
     "sendgrid": "the word apikey, with an API key as the password",
     "ses": "the user name of your SES SMTP credentials",
 }
@@ -234,7 +234,7 @@ class SMTPConfig:
     def __repr__(self) -> str:  # never show the password in logs or tracebacks
         return (
             f"SMTPConfig(host={self.host!r}, port={self.port}, security={self.security!r}, "
-            f"username={self.username!r}, password={'***' if self.password else None}"
+            f"username={_shown_login(self)!r}, password={'***' if self.password else None}"
             f"{', oauth2_token=***' if self.oauth2_token is not None else ''})"
         )
 
@@ -626,14 +626,19 @@ def _size_limit(smtp: smtplib.SMTP) -> int | None:
     return int(value) if value.isdigit() and int(value) > 0 else None
 
 
+def _shown_login(cfg: SMTPConfig) -> str | None:
+    """The user name, or ``***`` when it is the password too, as for Postmark."""
+    return "***" if cfg.username and cfg.password and cfg.username == reveal(cfg.password) else cfg.username
+
+
 def _open_error(cfg: SMTPConfig, step: str, exc: BaseException) -> str:
     """Explain a failure in :meth:`SMTPTransport.open` by the step it happened in."""
     where = f"{cfg.host}:{cfg.port}"
     if isinstance(exc, smtplib.SMTPAuthenticationError):
         if cfg.oauth2_token is not None:
             return (
-                f"login to {cfg.host} as {cfg.username} with an OAuth2 token failed ({_reason(exc)}). Check that the "
-                "token is not expired, allows SMTP sending, and is for that mailbox."
+                f"login to {cfg.host} as {_shown_login(cfg)} with an OAuth2 token failed ({_reason(exc)}). "
+                "Check that the token is not expired, allows SMTP sending, and is for that mailbox."
             )
         return (
             f"login to {cfg.host} failed ({_reason(exc)}). For Gmail use an app password; "
@@ -660,6 +665,8 @@ def _open_error(cfg: SMTPConfig, step: str, exc: BaseException) -> str:
             )
         return f"{where} failed during STARTTLS ({_reason(exc)})."
     if step == "login":
+        if isinstance(exc, UnicodeError):  # its text would quote the password
+            return f"login to {cfg.host} failed: the user name or password has characters other than ASCII."
         if isinstance(exc, smtplib.SMTPNotSupportedError):
             return (
                 f"{where} does not offer a login (no AUTH). For a relay that needs none, use --no-auth (username=None)."
@@ -856,13 +863,13 @@ class SMTPTransport:
                 hide[0] = False
             step = "ehlo"
             smtp.ehlo_or_helo_if_needed()  # so the server's SIZE is known before the first message
-        except (OSError, smtplib.SMTPException) as exc:
+        except (OSError, smtplib.SMTPException, UnicodeError) as exc:
             if smtp is not None:
                 try:
                     smtp.close()
                 except OSError:
                     pass
-            raise FatalSendError(_open_error(cfg, step, exc)) from exc
+            raise FatalSendError(_open_error(cfg, step, exc)) from (None if isinstance(exc, UnicodeError) else exc)
         self._smtp = smtp
         self.size_limit = _size_limit(smtp)
 

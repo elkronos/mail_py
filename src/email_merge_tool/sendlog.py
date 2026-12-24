@@ -108,6 +108,14 @@ class SendLog:
             raise DataError(
                 f"send log {self.path} is in use by another run{_holder(self.path)}; wait for it to finish"
             ) from None
+        if sys.platform != "win32":  # there an open file cannot be replaced
+            opened = os.fstat(fd)
+            try:
+                current = os.stat(self.path)
+            except FileNotFoundError:
+                current = None
+            if current is None or (opened.st_dev, opened.st_ino) != (current.st_dev, current.st_ino):
+                raise DataError(f"send log {self.path} was replaced or deleted while this run started; run it again")
         self._repair_tail()
 
     def _repair_tail(self) -> None:

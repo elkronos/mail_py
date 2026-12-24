@@ -46,6 +46,8 @@ class DKIMConfig:
         for name in ("selector", "domain"):
             if not re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?", getattr(self, name)):
                 raise ValueError(f"DKIM {name} {getattr(self, name)!r} is not a DNS name")
+        if isinstance(self.private_key, str) and ("-----BEGIN" in self.private_key or "\n" in self.private_key):
+            raise ValueError("private_key is the path of a key file; for the key itself pass Secret(text)")
 
     def sign(self, message: bytes) -> bytes:
         """``message``, as sent, with a ``DKIM-Signature`` header in front.

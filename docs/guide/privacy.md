@@ -68,7 +68,8 @@ When someone asks for their data to be deleted:
    shared the files with.
 
 Where another person's record names them, for example as a `Cc`, the address
-becomes `erased@erased.invalid`.
+becomes `erased@erased.invalid`. Erase by address and by participant id if you
+use both.
 
 A log without the person's record no longer stops a later run from
 mailing them. If they also asked for no more mail, keep their address on an

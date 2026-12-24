@@ -15,9 +15,9 @@ from typing import Any
 
 from ._files import replace_private, write_private
 from ._spreadsheet import write_table
-from .data import DataError, normalize_address
+from .data import DataError, is_valid_address, normalize_address
 from .experiment import read_assignments
-from .sendlog import SendLog
+from .sendlog import SendLog, _glued, _salvage, _scan
 
 __all__ = ["pseudonym", "pseudonymize_file", "erase_person"]
 
@@ -25,7 +25,7 @@ __all__ = ["pseudonym", "pseudonymize_file", "erase_person"]
 ERASED = "erased@erased.invalid"
 
 _MIN_KEY = 16
-_ADDRESS = re.compile(r"[^\s<>\"(),;:\[\]]+@[^\s<>\"(),;:\[\]]+")
+_ADDRESS = re.compile(r"[^\s<>\"(),;:\[\]\0]+(?:@|%40)[^\s<>\"(),;:\[\]\0]+")
 
 
 def pseudonym(address: str, key: bytes) -> str:
@@ -130,11 +130,13 @@ def erase_person(path: str | Path, who: str) -> int:
         raise DataError(f"file not found: {path}")
     if path.suffix.lower() == ".csv":
         return _erase_from_table(path, who)
+    if not _scan(path).log_records:  # before locking, which repairs the end of a log
+        raise DataError(f"{path}: not an email-merge send log or assignment table; nothing was changed")
     log = SendLog(path)
     try:
         log.lock()
         kept, changed = _without_person(_text_lines(path), who)
-        if sys.platform == "win32":  # an open file cannot be replaced there
+        if sys.platform == "win32":  # an open file cannot be replaced there, by anyone
             log.close()
         if changed:
             with replace_private(path) as handle:
@@ -145,25 +147,71 @@ def erase_person(path: str | Path, who: str) -> int:
 
 
 def _without_person(lines: list[str], who: str) -> tuple[list[str], int]:
-    key = normalize_address(who)
-
-    def erase(match: str) -> str:
-        return ERASED if normalize_address(match) == key else match
-
-    kept, changed = [], 0
+    """The lines without the person's records, and how many were removed or changed."""
+    # A damaged line may be the only record that somebody else was sent the
+    # message, so it goes only when the record resume reads from it is theirs.
+    pieces: list[tuple[str, dict[str, Any] | None, bool]] = []  # (text, record, whether it is damaged)
     for line in lines:
         record = _record(line)
-        if record is None:  # a damaged line: nothing in it can be edited safely
-            keep = who.casefold() not in line.casefold()
-            clean = line
+        if record is not None or not line.strip():
+            pieces.append((line, record, False))
+            continue
+        piece, after = _glued(line) or (line, None)
+        found = _salvage(piece)
+        pieces.append((piece.rstrip("\n") + "\n", found if isinstance(found, dict) else None, True))
+        if after is not None:
+            pieces.append((json.dumps(after, ensure_ascii=False) + "\n", after, False))
+
+    records = [record for _, record, _ in pieces if record is not None]
+    theirs = [r for r in records if r.get("id") == who]
+    messages = {r["message_id"] for r in theirs if r.get("message_id")}
+    named = {_to(r) for r in theirs} - {""}
+    named -= {_to(r) for r in records if r.get("id") not in (None, who)}  # an address two participants share
+    if is_valid_address(who):
+        named.add(normalize_address(who))
+
+    kept, changed = [], 0
+    for text, record, damaged in pieces:
+        if record is not None and (
+            record.get("id") == who or _to(record) in named or record.get("message_id") in messages
+        ):
+            changed += 1
+            continue
+        clean = text
+        if damaged or record is None:
+            clean = _erase_mentions(text, named)
         else:
-            keep = normalize_address(str(record.get("to") or "")) != key and record.get("id") != who
-            edited = _map_text(record, lambda text: _in_text(text, erase))
-            clean = line if edited == record else json.dumps(edited, ensure_ascii=False) + "\n"
-        changed += not keep or clean != line
-        if keep:
-            kept.append(clean)
+            edited = _map_text(record, lambda value: _erase_mentions(value, named))
+            if edited != record:
+                clean = json.dumps(edited, ensure_ascii=False) + "\n"
+        changed += clean != text
+        kept.append(clean)
     return kept, changed
+
+
+def _to(record: dict[str, Any]) -> str:
+    return normalize_address(str(record.get("to") or ""))
+
+
+def _erase_mentions(text: str, addresses: set[str]) -> str:
+    for address in addresses:
+        text = _replace_address(text, address, ERASED)
+    return text
+
+
+def _replace_address(text: str, address: str, new: str) -> str:
+    """Replace an address in free text, but not as a part of a longer one.
+
+    Its percent-encoded form (``ann%40example.org``) and its form in a bounce
+    address (``bounces+ann=example.org@...``) are replaced too.
+    """
+    local, _, domain = address.rpartition("@")
+    if not local:
+        return text
+    end = re.escape(domain) + r"(?![\w-]|\.\w)"
+    start = r"(?:(?<![\w.+-])|(?<=%[0-9A-Fa-f]{2}))" + re.escape(local)
+    text = re.sub(f"{start}(@|%40){end}", lambda m: new.replace("@", m.group(1)), text, flags=re.IGNORECASE)
+    return re.sub(rf"(?<![\w.]){re.escape(local)}={end}", new.replace("@", "="), text, flags=re.IGNORECASE)
 
 
 def _erase_from_table(path: Path, who: str) -> int:
@@ -200,18 +248,21 @@ def _record(line: str) -> dict[str, Any] | None:
 
 
 def _hide_record(record: dict[str, Any], hide: Callable[[str], str], key: bytes) -> dict[str, Any]:
-    known = [
-        record.get("to"),
-        *_listed(record.get("cc")),
-        *_listed(record.get("bcc")),
-        *_listed(record.get("accepted")),
-    ]
-    addresses = sorted({a for a in known if isinstance(a, str) and a}, key=len, reverse=True)
+    names = ("to", "cc", "bcc", "accepted")
+    known = [value for name in names for value in _listed(record.get(name)) if isinstance(value, str)]
+    addresses = sorted({normalize_address(value) for value in known} - {""}, key=len, reverse=True)
 
     def clean(text: str) -> str:
-        for address in addresses:  # as written, so a quoted local part is replaced whole
-            text = text.replace(address, hide(address))
-        return _in_text(text, lambda match: match if match.endswith("@pseudonym.invalid") else hide(match))
+        if text in known:
+            return hide(text)
+        for number, address in enumerate(addresses):
+            text = _replace_address(text, address, f"\0{number}\0@\0")
+        text = _in_text(text, hide)
+        for number, address in enumerate(addresses):  # last, so no pseudonym is taken for an address
+            local, _, domain = hide(address).partition("@")
+            for sign in ("@", "%40", "="):
+                text = re.sub(f"\0{number}\0{sign}\0", f"{local}{sign}{domain}", text)
+        return text
 
     result: dict[str, Any] = _map_text(record, clean)
     if isinstance(record.get("row_key"), str):

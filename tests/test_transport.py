@@ -2,7 +2,15 @@ import sys
 
 import pytest
 
-from email_merge_tool import DKIMConfig, EmailMergeError, PermanentSendError, Secret, SMTPConfig, SMTPTransport
+from email_merge_tool import (
+    DKIMConfig,
+    EmailMergeError,
+    FatalSendError,
+    PermanentSendError,
+    Secret,
+    SMTPConfig,
+    SMTPTransport,
+)
 from email_merge_tool.message import build_message
 from email_merge_tool.templates import RenderedMessage as Rendered
 from email_merge_tool.transport import (
@@ -206,3 +214,24 @@ def test_dkim_settings(monkeypatch):
     monkeypatch.setitem(sys.modules, "dkim", None)
     with pytest.raises(EmailMergeError, match=r"email-merge-tool\[dkim\]"):
         DKIMConfig("mail", "example.org", "key.pem").sign(b"")
+
+
+def test_the_dkim_key_itself_is_not_taken_for_a_path():
+    with pytest.raises(ValueError, match="pass Secret") as caught:
+        DKIMConfig("mail", "example.org", "-----BEGIN RSA PRIVATE KEY-----\nMIISECRET")
+    assert "MIISECRET" not in str(caught.value)
+
+
+def test_a_user_name_that_is_the_password_is_masked():
+    assert "TOKEN" not in repr(SMTPConfig.from_service("postmark", "TOKEN", "TOKEN"))
+
+
+def test_a_password_the_login_cannot_carry(fake_smtp, monkeypatch):
+    def login(self, user, password):
+        password.encode("ascii")
+
+    monkeypatch.setattr(fake_smtp, "login", login)
+    transport = SMTPTransport(SMTPConfig("h", 587, username="u", password="gehéim"))
+    with pytest.raises(FatalSendError, match="other than ASCII") as caught:
+        transport.open()
+    assert "geh" not in str(caught.value) and fake_smtp.instances[0].closed

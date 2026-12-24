@@ -70,6 +70,8 @@
 - A no-contact holdout arm: `mail_merge(seed=..., holdout_weight=W)` and `--holdout-weight W` add an arm named `holdout` with weight W next to the templates'. Its people are validated, assigned and recorded in the table with status `holdout`, and never sent anything: they are skipped with "holdout: the no-contact arm", are not logged one by one, and do not count toward `limit`. With a holdout, `seed` works with one template. A later run can send the winning text to the holdout with `--variants-from` and `--variant-map holdout=winner`.
 
 ### Fixed
+- A signal during a run started with standard error closed no longer writes its notice into the send log.
+- A password with characters other than ASCII is reported as such, instead of as a codec error.
 - A closed pipe or a terminal that cannot show a character no longer stops a run while it sends.
 - Control characters and bidirectional overrides from the data are escaped in everything printed.
 - `--log` or `--assignments` that names an input file is refused; it would have overwritten the file.

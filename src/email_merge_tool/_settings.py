@@ -27,24 +27,29 @@ _SERVER = (
     "service host port security username no-auth password-file password-command oauth2-token-command ca-file"
 ).split()
 
+_LOGIN = "username password-file password-command oauth2-token-command".split()
+
 
 class SettingsError(ValueError):
     """A settings file, or a password source, that cannot be used."""
 
 
-def default_path() -> Path:
-    """Where a settings file is read from without ``--config``."""
+def default_path() -> Path | None:
+    """Where a settings file is read from without ``--config``; None without a home directory."""
     if sys.platform == "win32":
         base = os.environ.get("APPDATA")
     else:
         base = os.environ.get("XDG_CONFIG_HOME")
-    return (Path(base) if base else Path.home() / ".config") / "email-merge" / "config.ini"
+    try:
+        return (Path(base) if base else Path.home() / ".config") / "email-merge" / "config.ini"
+    except RuntimeError:  # some containers and services have none
+        return None
 
 
 def apply_settings(parser: argparse.ArgumentParser, args: argparse.Namespace, argv: Sequence[str]) -> Path | None:
     """Use a settings file's values as the defaults of ``parser``; returns the file, or None without one."""
     path = Path(args.config) if args.config else default_path()
-    if not args.config and not path.is_file():
+    if path is None or not args.config and not path.is_file():
         return None
     reader = configparser.ConfigParser(interpolation=None)
     try:
@@ -52,8 +57,13 @@ def apply_settings(parser: argparse.ArgumentParser, args: argparse.Namespace, ar
             reader.read_file(handle)
     except FileNotFoundError:
         raise SettingsError(f"settings file not found: {path}") from None
-    except (OSError, UnicodeDecodeError, configparser.Error) as exc:
-        raise SettingsError(f"{path} cannot be read: {' '.join(str(exc).split())}") from None
+    except configparser.Error as exc:  # its text quotes the line, which may be a password
+        number = getattr(exc, "lineno", None) or next((n for n, _ in getattr(exc, "errors", ())), None)
+        where = f"line {number}" if number else "it"
+        raise SettingsError(f"{path}: {where} is not a [{SECTION}] heading or a new 'name = value' setting") from None
+    except (OSError, UnicodeDecodeError) as exc:
+        reason = getattr(exc, "strerror", None) or "it is not UTF-8 text"
+        raise SettingsError(f"{path} cannot be read: {reason}") from None
     if not reader.has_section(SECTION):
         raise SettingsError(f"{path} has no [{SECTION}] section")
     values = dict(reader.items(SECTION))
@@ -64,6 +74,9 @@ def apply_settings(parser: argparse.ArgumentParser, args: argparse.Namespace, ar
         raise SettingsError(f"{path}: {', '.join(unknown)} cannot be set in a file; the settings are {', '.join(KEYS)}")
     if args.service or args.host:
         values = {key: value for key, value in values.items() if key not in _SERVER}
+    if args.no_auth or args.security == "none":
+        for key in _LOGIN:
+            values.pop(key, None)
     if args.oauth2_token_command or args.password_file or args.password_command:
         for key in ("oauth2-token-command", "password-file", "password-command"):
             values.pop(key, None)

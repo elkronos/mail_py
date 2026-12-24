@@ -89,7 +89,7 @@ def test_server_settings(options, expected):
 
 
 def test_a_sending_service_needs_its_own_user_name(files, capsys):
-    argv = [*BASE, "--service", "postmark", "--send", "--log", "log.jsonl"]
+    argv = [*BASE, "--service", "brevo", "--send", "--log", "log.jsonl"]
     assert "needs --username" in fails(argv, capsys)
 
 
@@ -194,14 +194,16 @@ def test_the_users_settings_file_is_read(files, monkeypatch, capsys):
         ("[email-merge]\nport = 0\n", "port: needs"),
         ("[email-merge]\nsecurity = tls\n", "security: invalid choice"),
         ("[other]\n", "no [email-merge] section"),
-        ("nonsense\n", "cannot be read"),
+        ("password = hunter2\n", "line 1 is not"),
+        ("[email-merge]\npassword hunter2\n", "line 2 is not"),
         (None, "not found"),
     ],
 )
 def test_bad_settings_files(files, capsys, text, problem):
     if text is not None:
         (files / "s.ini").write_text(text)
-    assert problem in fails([*BASE, "--config", "s.ini"], capsys)
+    error = fails([*BASE, "--config", "s.ini"], capsys)
+    assert problem in error and "hunter2" not in error
 
 
 def test_init_writes_files_that_work(files, capsys):
@@ -296,3 +298,67 @@ def test_an_unexpected_error_is_one_line(files, monkeypatch, capsys):
     assert "unexpected error: KeyError" in err and "Traceback" not in err
     assert main([*BASE, "-v"]) == 3
     assert "Traceback" in capsys.readouterr().err
+
+
+def test_the_postmark_token_is_not_shown(files, fake_smtp, capsys):
+    argv = [*BASE, "--service", "postmark", "--send", "--yes", "--log", "log.jsonl", "--rate", "0"]
+    (files / "pw").write_text("SECRET-TOKEN\n")
+    assert main([*argv, "--password-file", "pw"]) == 0
+    assert fake_smtp.instances[0].logged_in == ("SECRET-TOKEN", "SECRET-TOKEN")
+    shown = capsys.readouterr()
+    assert "SECRET" not in shown.out + shown.err and "login with the server API token" in shown.out
+    assert "takes no --username" in fails([*argv, "--username", "SECRET-TOKEN"], capsys)
+
+
+def test_settings_that_suit_only_sending_do_not_block_the_rest(files, fake_smtp, capsys):
+    (files / "pw").write_text("pw\n")
+    (files / "s.ini").write_text("[email-merge]\nhost = h\npassword-file = pw\ndaily-limit = 10\n")
+    assert main([*BASE, "--config", "s.ini"]) == 0
+    assert main([*BASE, "--config", "s.ini", "--check"]) == 0
+    assert main([*BASE, "--config", "s.ini", "--check", "--no-auth"]) == 0
+    assert fake_smtp.instances[-1].logged_in is None
+    assert "--daily-limit needs --log" in fails([*BASE, "--daily-limit", "5"], capsys)
+    assert "--daily-limit needs --log" in fails([*BASE, "--config", "s.ini", "--send", "--no-log"], capsys)
+
+
+def test_it_starts_without_a_home_directory(files, monkeypatch, capsys):
+    def no_home():
+        raise RuntimeError("Could not determine home directory.")
+
+    monkeypatch.delenv("XDG_CONFIG_HOME")
+    monkeypatch.delenv("APPDATA")
+    monkeypatch.setattr("pathlib.Path.home", no_home)
+    assert main(BASE) == 0
+    monkeypatch.setenv("APPDATA" if sys.platform == "win32" else "XDG_CONFIG_HOME", "/a/100%zz")
+    with pytest.raises(SystemExit) as done:
+        main(["--help"])
+    assert done.value.code == 0
+
+
+def test_a_closed_input_is_no_confirmation(files, fake_smtp, monkeypatch, capsys):
+    def lost(prompt):
+        raise RuntimeError("input(): lost sys.stdin")
+
+    monkeypatch.setattr("builtins.input", lost)
+    argv = [a for a in [*SEND, "--no-auth"] if a != "--yes"]
+    assert "add --yes" in fails(argv, capsys)
+    assert fake_smtp.instances == []
+
+
+@posix
+def test_a_signal_with_closed_stderr_does_not_write_into_the_log(files):
+    code = (
+        "import os, signal, sys\n"
+        "os.close(2); sys.stderr = None\n"
+        "import email_merge_tool.cli as c\n"
+        "class Stops:\n"
+        "    def open(self): pass\n"
+        "    def close(self): pass\n"
+        "    def send(self, message): os.kill(os.getpid(), signal.SIGINT); return {}\n"
+        "c._transport = lambda *a: Stops()\n"
+        "sys.exit(c.main())\n"
+    )
+    argv = [sys.executable, "-c", code, *SEND, "--no-auth", "--rate", "0"]
+    assert subprocess.run(argv, stdout=subprocess.DEVNULL, timeout=30).returncode == 130
+    assert "Stopping" not in (files / "log.jsonl").read_text()
+    assert [r["status"] for r in log_table("log.jsonl")] == ["sent"]

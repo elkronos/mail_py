@@ -83,7 +83,7 @@ your address:
 | `--service` | Host | User name | Password |
 | --- | --- | --- | --- |
 | `ses:REGION`, e.g. `ses:eu-west-1` | email-smtp.REGION.amazonaws.com | the user name of your SES *SMTP credentials* | their password (not an AWS access key) |
-| `postmark` | smtp.postmarkapp.com | the server API token | the same token |
+| `postmark` | smtp.postmarkapp.com | none: leave out `--username` | the server API token |
 | `mailgun`, `mailgun-eu` | smtp.mailgun.org, smtp.eu.mailgun.org | the domain's SMTP user | its password |
 | `sendgrid` | smtp.sendgrid.net | `apikey` | an API key |
 | `brevo` | smtp-relay.brevo.com | the SMTP login shown under SMTP & API | the SMTP key |

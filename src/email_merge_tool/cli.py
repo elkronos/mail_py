@@ -355,7 +355,8 @@ def build_parser() -> argparse.ArgumentParser:
     g.add_argument(
         "--config",
         metavar="FILE",
-        help=f"settings file with the server, login and rate (default: {default_path()} when it exists)",
+        help=f"settings file with the server, login and rate (default: "
+        f"{str(default_path() or 'none').replace('%', '%%')} when it exists)",
     )
     g.add_argument("-q", "--quiet", action="store_true", help="print problems and totals, not each message")
     g.add_argument("-v", "--verbose", action="store_true", help="also print retries, and details of unexpected errors")
@@ -386,7 +387,7 @@ def _transport(args: argparse.Namespace, server: _Server) -> SMTPTransport:
         server.host,
         server.port,
         server.security,
-        server.login,
+        password if server.login_is_password else server.login,
         Secret(password) if password is not None else None,
         timeout=args.timeout,
         oauth2_token=token,
@@ -623,10 +624,12 @@ class _Server:
     port: int
     security: str
     login: str | None  # None: no login
+    login_is_password: bool = False  # Postmark takes one token as both
 
     def __str__(self) -> str:
         security = {"ssl": "TLS", "starttls": "STARTTLS", "none": "not encrypted"}[self.security]
-        return f"{self.host}:{self.port} ({security}), " + (f"login {self.login}" if self.login else "no login")
+        login = f"login {self.login}" if self.login else "no login"
+        return f"{self.host}:{self.port} ({security}), {login}"
 
 
 def _server(args: argparse.Namespace, templates: Sequence[Template]) -> _Server:
@@ -656,6 +659,10 @@ def _server(args: argparse.Namespace, templates: Sequence[Template]) -> _Server:
         return _Server(host, port, security, None)
     login = args.username
     service = (args.service or "").lower().partition(":")[0]
+    if service == "postmark":  # a user name on the command line would be shown and saved in the shell's history
+        if login:
+            raise SettingsError("--service postmark takes no --username: the server API token is the password alone")
+        return _Server(host, port, security, "with the server API token", login_is_password=True)
     if not login and service == "sendgrid":
         login = "apikey"
     elif not login and service in SERVICE_LOGINS:
@@ -731,6 +738,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _COMMANDS[words[0]](words[1:])
     parser = build_parser()
     args = parser.parse_args(argv)
+    daily_limit_given = args.daily_limit is not None
     settings = None
     try:
         settings = apply_settings(parser, args, words)
@@ -764,7 +772,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         parser.error("--resume needs --log FILE: the log of the run you are continuing")
     if args.retry_bounced and not args.resume:
         parser.error("--retry-bounced needs --resume: only a resumed run skips bounced addresses")
-    if args.daily_limit is not None and not args.log:
+    if args.daily_limit is not None and not args.log and (args.send or daily_limit_given):
         parser.error("--daily-limit needs --log: the log is where the last 24 hours are counted")
     statuses = None
     if args.exclude_status is not None:
@@ -846,7 +854,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             resume=args.resume,
             retry_bounced=args.retry_bounced,
             limit=args.limit,
-            daily_limit=args.daily_limit,
+            daily_limit=args.daily_limit if args.log else None,
             list_unsubscribe=args.list_unsubscribe,
             one_click_unsubscribe=args.one_click,
             extra_headers=_header_options(args.header),
@@ -991,8 +999,9 @@ def _log_to_stderr() -> logging.Handler:
 
 def _confirmed(prompt: str) -> bool:
     try:
-        return input(prompt).strip() == "yes"
-    except EOFError:
+        say(prompt)
+        return input("").strip() == "yes"
+    except (EOFError, RuntimeError, ValueError):  # at its end, missing, or closed
         raise SettingsError("no terminal to confirm on; add --yes to send without asking") from None
 
 
@@ -1115,9 +1124,11 @@ class _StopOnSignal:
         if self.signum is not None:
             raise KeyboardInterrupt  # the second signal: stop now; the message in flight is logged
         self.signum = signum
-        try:
-            os.write(2, b"\nStopping after the current message; press Ctrl-C again to stop at once.\n")
-        except OSError:
+        try:  # not to descriptor 2, which is another file when stderr was closed at the start
+            note = b"\nStopping after the current message; press Ctrl-C again to stop at once.\n"
+            if sys.stderr is not None:
+                os.write(sys.stderr.fileno(), note)
+        except (OSError, ValueError):
             pass
 
     def __call__(self) -> bool:

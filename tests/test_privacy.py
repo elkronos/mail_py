@@ -119,3 +119,84 @@ def test_privacy_commands(run, capsys, monkeypatch):
     assert "ann@example.org" in sent_addresses("log.jsonl")  # every file is looked for before any is changed
     assert main(["erase", "ann@example.org", "log.jsonl", "table.csv", "--yes"]) == 0
     assert "ann@example.org" not in sent_addresses("log.jsonl")
+
+
+def write_log(path, *records):
+    path.write_text("".join(r if isinstance(r, str) else json.dumps(r) + "\n" for r in records))
+    return path
+
+
+def test_erasing_keeps_what_damaged_lines_say_about_others(tmp_path):
+    damaged = '{"timestamp": "2026-01-07T07:07:07+00:00", "to": "joann@example.org", "status": "sen\n'
+    for who in ("ann@example.org", "7"):
+        mine = {"to": "ann@example.org", "id": "7", "status": "sent", "message_id": "1"}
+        log = write_log(tmp_path / "log.jsonl", mine, damaged)
+        assert erase_person(log, who) == 1
+        assert sent_addresses(log) == {"joann@example.org"}
+
+
+def test_erasing_refuses_a_file_that_is_no_log(tmp_path):
+    listed = "ann@example.org\njoann@example.org\nbob@example.org"
+    (tmp_path / "optouts.txt").write_text(listed)
+    with pytest.raises(DataError):
+        erase_person(tmp_path / "optouts.txt", "ann@example.org")
+    assert (tmp_path / "optouts.txt").read_text() == listed
+
+
+def test_erasing_by_id_takes_the_sending_records_and_mentions(tmp_path):
+    log = write_log(
+        tmp_path / "log.jsonl",
+        {"type": "sending", "to": "ann@example.org", "message_id": "1"},
+        {"to": "ann@example.org", "id": "P1", "status": "sent", "message_id": "1"},
+        {"type": "sending", "to": "home@example.org", "message_id": "2"},
+        {"to": "home@example.org", "id": "P1", "status": "sent", "message_id": "2"},
+        {"to": "home@example.org", "id": "P2", "status": "sent", "message_id": "3"},
+        {"to": "bo@example.org", "id": "P3", "status": "failed", "message_id": "4", "detail": "rcpt=ann@example.org"},
+    )
+    erase_person(log, "P1")
+    assert "ann@" not in log.read_text()
+    assert [(r["to"], r["id"]) for r in read_log(log)] == [("home@example.org", "P2"), ("bo@example.org", "P3")]
+
+
+def test_addresses_inside_replies(tmp_path):
+    detail = "rcpt=ann@x.org to=<Ann@x.org> bounces+ann=x.org@lab.org e=%3Cann%40x.org%3E joann@x.org ann@x.org.uk"
+    log = write_log(
+        tmp_path / "log.jsonl", {"to": "bo@y.org", "status": "failed", "cc": ["ann@x.org"], "detail": detail}
+    )
+    pseudonymize_file(log, tmp_path / "copy.jsonl", KEY)
+    copy = (tmp_path / "copy.jsonl").read_text()
+    assert not any(part in copy for part in ("ann", "x.org", "y.org", "jo", "\\u0000"))
+    assert copy.count(pseudonym("ann@x.org", KEY)) == 3 and pseudonym("joann@x.org", KEY) in copy
+    erase_person(log, "ann@x.org")
+    text = log.read_text()
+    assert "joann@x.org ann@x.org.uk" in text and text.count("ann") == 2
+
+
+@pytest.mark.skipif(os.name != "posix", reason="an open file cannot be replaced on Windows")
+def test_a_run_does_not_write_to_a_log_that_was_replaced(run):
+    with SendLog("log.jsonl") as log:
+        assert erase_person("log.jsonl", "ann@example.org")
+        with pytest.raises(DataError, match="was replaced"):
+            log.lock()
+
+
+def test_a_run_does_not_bring_an_erased_person_back(tmp_path):
+    table = tmp_path / "table.csv"
+
+    class Erases:
+        def open(self):
+            pass
+
+        def close(self):
+            pass
+
+        def send(self, message):
+            if table.exists() and "ann" in table.read_text():
+                erase_person(table, "ann@example.org")
+
+    templates = [parse_template(f"Subject: {n}\n\nHi\n", name=n) for n in "ab"]
+    options = dict(sender="lab@example.org", seed=1, assignments_path=table, dry_run=False, transport=Erases())
+    mail_merge(templates, PEOPLE, log_path=tmp_path / "log.jsonl", **options)
+    rows = read_assignments(table)
+    assert {r["address"] for r in rows} == {"bo@example.org", "cy@example.org", "di@example.org"}
+    assert {r["status"] for r in rows} == {"sent"}
