@@ -522,7 +522,8 @@ def test_lint_html_accessibility_and_image_only():
     ]
     good = Template(
         subject="s",
-        html='<html lang="en"><body><table role="presentation"><tr><td><img src="logo.png" alt=""></td></tr></table>'
+        html='<html lang="en"><body><table role="presentation"><tr><td>'
+        '<img src="https://x.org/i.png" alt=""></td></tr></table>'
         "<p>Hi {first_name}, the spring results are ready to read.</p><table><tr><th>Group</th></tr></table>"
         "</body></html>",
     )
