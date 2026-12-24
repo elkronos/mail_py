@@ -456,9 +456,12 @@ def test_long_non_ascii_attachment_names_round_trip(length):
     assert b"filename*0*=utf-8''%E6%8A%A5" in wire and b"filename*1*=" in wire
 
 
-def test_attachment_name_cannot_inject_a_header(tmp_path):
+def test_attachment_name_cannot_inject_a_header():
     name = "=?utf-8?q?=0D=0ABcc:_e@evil.org?=.pdf"  # the stdlib decodes this into a line break
-    wire, part = attach(tmp_path, name)
+    message = EmailMessage(policy=POLICY)
+    _attach(message, b"%PDF", name)  # built directly, since Windows allows no "?" in a file name
+    wire = wire_bytes(message)
+    (part,) = message_from_bytes(wire, policy=policy.default).iter_attachments()
     assert b"\r\nBcc" not in wire
     assert part.get_filename() == name
     assert attachment_name("bell\x07and​space.txt") == "bell_and_space.txt"
