@@ -109,7 +109,7 @@ that connects with it, a row in the provider table of
 3. Merge to `main` once the `all-green` check passes.
 4. Tag and push: `git tag -a vX.Y.Z -m X.Y.Z && git push origin vX.Y.Z`.
 5. Watch the Release workflow. It checks that the tag matches `__version__`
-   and the CHANGELOG, builds and tests the wheel, publishes to PyPI once the
+   and the CHANGELOG (with nothing left under `## Unreleased`), builds and tests the wheel, publishes to PyPI once the
    `pypi` environment's reviewer approves, and creates the GitHub release with
    the CHANGELOG section as its notes.
 6. In a fresh virtual environment, check `pip install email-merge-tool==X.Y.Z`.

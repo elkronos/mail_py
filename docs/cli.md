@@ -14,7 +14,7 @@ Without `--send`, the command validates everything, prints the first message
 
 | Option | Meaning |
 | --- | --- |
-| `-t, --template FILE` | Template (`.txt` or `.html`). `NAME=FILE` names it, as in `-t control=invite.txt`; the default name is the file name without its extension. Repeat it for experimental variants. The name is recorded in the send log's `variant` field and the assignments table. |
+| `-t, --template FILE` | Template (`.txt`, `.html`, or `.md` with the `markdown` extra). `NAME=FILE` names it, as in `-t control=invite.txt`; the default name is the file name without its extension. Repeat it for experimental variants. The name is recorded in the send log's `variant` field and the assignments table. |
 | `--html FILE` | HTML version of the matching `-t`. Give it once per `-t`, in the same order. |
 | `-d, --data FILE` | Recipients, `.csv` or `.json`. |
 | `--to-field COLUMN` | Address column (default `email`). |

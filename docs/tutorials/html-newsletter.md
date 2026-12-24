@@ -27,6 +27,13 @@ screen readers, text-only clients and some spam filters use the text part.
 If you only write HTML, a text version is generated automatically, with links
 kept as `text (url)`. Writing your own text version gives better results.
 
+## Add your logo
+
+Put `logo.png` next to `newsletter.html` and write
+`<img src="logo.png" alt="Example Institute" width="160">`. The image is sent
+inside each message. See [images](../guide/templates.md#images), which also
+covers when a web address is the better choice.
+
 ## Unsubscribe headers
 
 ```python

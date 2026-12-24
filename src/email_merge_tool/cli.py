@@ -64,7 +64,7 @@ def build_parser() -> argparse.ArgumentParser:
         action="append",
         required=True,
         metavar="FILE",
-        help="template file (.txt or .html); NAME=FILE names it (default: the file name without extension); "
+        help="template file (.txt, .html or .md); NAME=FILE names it (default: the file name without extension); "
         "repeat for experimental variants",
     )
     g.add_argument(
@@ -348,7 +348,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             load_template(path, html_path=h, name=name)
             for (name, path), h in zip(map(_template_option, args.template), htmls, strict=True)
         ]
-        several = len(templates) > 1  # show each result's template
+        several = len(templates) > 1 or bool(args.holdout_weight)  # show each result's arm
         weights = [w.strip() for w in args.weights.split(",")] if args.weights else None
         common = dict(
             sender=args.sender,
@@ -596,7 +596,9 @@ def _show_preview(report: MergeReport, count: int) -> None:
         print(body.get_content() if body is not None else "")
         html = message.get_body(("html",))
         if html is not None:
-            print(f"(HTML part: {len(html.get_content().encode('utf-8')) / 1000:.1f} KB)")
+            images = sum(part.get_content_maintype() == "image" for part in message.walk() if part["Content-ID"])
+            shown = f", {images} inline image(s)" if images else ""
+            print(f"(HTML part: {len(html.get_content().encode('utf-8')) / 1000:.1f} KB{shown})")
 
 
 def _assignment_lines(

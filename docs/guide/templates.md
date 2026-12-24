@@ -31,8 +31,8 @@ Dear {first_name},
 - Files are read as UTF-8, and byte-order marks at the start are ignored.
   For a file saved in another encoding, pass
   `load_template(..., encoding="cp1252")`.
-- Files ending in `.html`, `.htm` or `.xhtml` are HTML bodies. Everything else
-  is plain text.
+- Files ending in `.html`, `.htm` or `.xhtml` are HTML bodies, and `.md` or
+  `.markdown` files are [Markdown](#markdown). Everything else is plain text.
 - `To` always comes from the data (the `email` column, or `--to-field`).
 - `From` in the template replaces `sender=` (`--from`), and validation warns
   when the two differ. Whichever is used must be exactly one valid address for
@@ -189,6 +189,7 @@ warnings are shown and the run goes on.
 | `{{first_name}}` for a column `first_name`, and Jinja `{% ... %}` | warning |
 | A placeholder inside a link whose value has `+`, `&`, `#`, `?`, `%`, quotes or spaces, without `!url` (see [Links](#links)) | warning |
 | HTML that is mostly images (fewer than 5 words of text) | warning |
+| A local image that is missing or outside the template's folder (that row; see [images](#images)) | error |
 | `<img>` without `alt`, `<html>` without `lang`, a layout `<table>` without `role="presentation"` | warning |
 | An HTML body without a text version whose generated text part is empty (see [text and HTML together](#text-and-html-together)) | warning |
 | Text and HTML bodies that use different placeholders (those in the subject excepted) | warning |
@@ -361,6 +362,40 @@ keeps the layout readers need:
 When that text comes out empty, for example for an HTML body that is only an
 image without `alt` text, validation warns: add a text version, or check the
 HTML for an unclosed `<style>` or `<script>`, which hides everything after it.
+
+## Markdown
+
+A `.md` template is converted to an HTML body, and the plain-text part is
+generated from it. It needs the `markdown` extra
+(`pip install "email-merge-tool[markdown]"`):
+
+```text
+Subject: Workshop on {date}
+
+Dear {first_name|colleague},
+
+The workshop is on **{date}**. [Sign up here](https://example.org/w?id={id!url}).
+```
+
+Headings, emphasis, links, lists, tables and raw HTML work as usual in
+Markdown. End a line with two spaces to break it there. Placeholders are
+filled in after the conversion, so a value such as `*TBC*` is shown as typed
+and escaped as in any HTML body.
+
+## Images
+
+An image with a local file name, such as `<img src="logo.png" alt="Lab logo">`
+or `![Lab logo](logo.png)`, is sent inside the message (as a `cid:` inline
+image), so it shows without the reader loading anything from the web. The file
+is read from the folder of the HTML or Markdown template, or a folder below
+it; an absolute path or one that leaves that folder is an error, and so is a
+missing file, before anything is sent. The name may hold placeholders after
+its first character (`src="badges/{id}.png"`).
+
+Each image adds its size, plus a third, to every message, so keep them small.
+For large or many images, use `https:` addresses. In code, pass
+`image_dir="folder"` to `Template` or `parse_template`; without it a local
+`src` gets a warning, since recipients would see no image.
 
 ## Templates in code
 

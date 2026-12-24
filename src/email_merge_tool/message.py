@@ -256,6 +256,20 @@ def _attach(msg: EmailMessage, data: bytes, name: str) -> None:
     part.replace_header("Content-Disposition", _verbatim_header("Content-Disposition", ["attachment;", *filenames]))
 
 
+def _embed(html_part: Message, path: Path, cid: str) -> None:
+    """Add an image to the HTML part, which becomes ``multipart/related`` (RFC 2387)."""
+    ctype = attachment_type(path.name)
+    if not ctype.startswith("image/"):
+        raise ValueError(f"the image {path.name!r} has no image file extension, such as .png or .jpg")
+    assert isinstance(html_part, EmailMessage)
+    html_part.add_related(path.read_bytes(), *ctype.split("/", 1), cid=f"<{cid}>", disposition="inline")
+    *_, image = html_part.iter_parts()
+    ascii_name = "".join(c if c.isascii() and (c.isalnum() or c in "._-") else "_" for c in path.name)
+    image.replace_header(
+        "Content-Disposition", _verbatim_header("Content-Disposition", ["inline;", f'filename="{ascii_name[-60:]}"'])
+    )
+
+
 def _rfc2231_filename(name: str) -> list[str]:
     """The ``filename*`` parameter for a non-ASCII ``name``, as header tokens.
 
@@ -443,7 +457,8 @@ def build_message(
 
     The message always has ``Date`` and ``Message-ID`` headers (RFC 5322),
     a plain-text part, and, when the template has HTML, a
-    ``multipart/alternative`` HTML part. It uses :data:`POLICY`. Text parts
+    ``multipart/alternative`` HTML part, which holds the template's local
+    images (``multipart/related``). It uses :data:`POLICY`. Text parts
     are UTF-8 in ``7bit``, quoted-printable or base64 (never ``8bit``). A
     non-ASCII subject, display name or other header value is written as RFC
     2047 encoded words by the tool, so those headers have the same bytes on
@@ -517,6 +532,9 @@ def build_message(
     msg.set_content(rendered.text, cte=_transfer_encoding(rendered.text))
     if rendered.html is not None:
         msg.add_alternative(rendered.html, subtype="html", cte=_transfer_encoding(rendered.html))
+        for cid, path in rendered.images.items():
+            *_, html_part = msg.iter_parts()
+            _embed(html_part, path, cid)
     for item in attachments:
         _attach(msg, Path(item).read_bytes(), attachment_name(item))
     return msg

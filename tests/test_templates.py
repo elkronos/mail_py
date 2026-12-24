@@ -4,12 +4,13 @@ import html
 import io
 import pickle
 import re
+import sys
 from email import policy
 
 import pytest
 
 from email_merge_tool import Template, TemplateError, html_to_text, load_template, mail_merge, parse_template
-from email_merge_tool.templates import _fill_addresses, fill, placeholders
+from email_merge_tool.templates import _fill_addresses, fill, placeholders, template_sha256
 
 
 def test_fill_and_escapes():
@@ -775,3 +776,78 @@ def test_placeholders_in_a_bare_address(template, values, filled):
 def test_a_bare_address_placeholder_cannot_add_a_recipient():
     with pytest.raises(TemplateError, match="not one address"):
         _fill_addresses("{netid}@example.org", {"netid": "x@evil.example, ann"})
+
+
+PNG = b"\x89PNG\r\n\x1a\n" + b"0" * 40
+
+
+def _image_template(folder, src="logo.png"):
+    (folder / "logo.png").write_bytes(PNG)
+    (folder / "news.html").write_text(f'Subject: News\n\n<p>Hi {{name}}</p><img src="{src}" alt="Logo">')
+    return load_template(folder / "news.html")
+
+
+def test_a_local_image_is_sent_inside_the_message(tmp_path):
+    report = mail_merge(_image_template(tmp_path), [{"email": "ann@example.org", "name": "Ann"}], sender="t@x.org")
+    message = report.messages[0]
+    assert message.get_content_type() == "multipart/alternative"
+    related = list(message.iter_parts())[1]
+    assert related.get_content_type() == "multipart/related"
+    page, image = related.iter_parts()
+    cid = image["Content-ID"].strip("<>")
+    assert f'src="cid:{cid}"' in page.get_content()
+    assert image.get_content() == PNG and image.get_content_type() == "image/png"
+    assert image.get_content_disposition() == "inline" and image.get_filename() == "logo.png"
+    assert message.get_body(("plain",)).get_content().split() == ["Hi", "Ann", "Logo"]
+
+
+@pytest.mark.parametrize(
+    ("src", "problem"),
+    [
+        ("missing.png", "image not found"),
+        ("../logo.png", "outside the template's folder"),
+        ("%2e%2e/logo.png", "outside the template's folder"),
+        ("/etc/hostname", "outside the template's folder"),
+    ],
+)
+def test_a_local_image_must_be_a_file_in_the_template_folder(tmp_path, src, problem):
+    (tmp_path / "logo.png").write_bytes(PNG)
+    (tmp_path / "t").mkdir()
+    tpl = _image_template(tmp_path / "t", src)
+    with pytest.raises(TemplateError, match=problem):
+        tpl.render({"email": "ann@example.org", "name": "Ann"})
+
+
+def test_web_images_are_left_alone_and_a_local_one_without_a_folder_warns(tmp_path):
+    tpl = _image_template(tmp_path, "https://example.org/logo.png")
+    assert tpl.render({"email": "a@x.org", "name": "Ann"}).images == {}
+    tpl = Template(subject="Hi", html='<p>one two three four five</p><img src="logo.png" alt="">')
+    assert any("recipients see no image" in str(i) for i in tpl.lint())
+
+
+def test_an_image_change_changes_the_fingerprint(tmp_path):
+    before = template_sha256(_image_template(tmp_path))
+    (tmp_path / "logo.png").write_bytes(PNG + b"1")
+    assert template_sha256(load_template(tmp_path / "news.html")) != before
+
+
+def test_markdown_template(tmp_path):
+    pytest.importorskip("markdown")
+    path = tmp_path / "invite.md"
+    path.write_text(
+        "Subject: Hi {first_name}\n\n# Hello\n\nDear {first_name|*you*}, [go](https://x.org/?e={email!url})"
+    )
+    tpl = load_template(path)
+    assert tpl.fields == {"first_name", "email"}
+    sent = tpl.render({"email": "a+b@x.org", "first_name": "*Ann* <b>"})
+    assert "<h1>Hello</h1>" in sent.html and "Dear *Ann* &lt;b&gt;," in sent.html
+    assert 'href="https://x.org/?e=a%2Bb%40x.org"' in sent.html
+    assert "Dear *Ann* <b>, go (https://x.org/?e=a%2Bb%40x.org)" in sent.text
+    with pytest.raises(TemplateError, match="already Markdown"):
+        load_template(path, html_path=path)
+
+
+def test_markdown_without_the_extra_names_it(monkeypatch):
+    monkeypatch.setitem(sys.modules, "markdown", None)
+    with pytest.raises(TemplateError, match=r"email-merge-tool\[markdown\]"):
+        parse_template("Subject: Hi\n\nHello", format="markdown")

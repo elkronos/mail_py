@@ -15,12 +15,29 @@ check_release = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(check_release)
 
 
-def test_release_check_accepts_the_current_version(capsys):
-    # Fails when __version__ changes without a matching CHANGELOG.md section.
-    assert check_release.main([f"v{__version__}"]) == 0
+def test_the_current_version_has_a_changelog_section():
+    assert check_release.release_notes(__version__)
+
+
+def _root(tmp_path, changelog):
+    (tmp_path / "src" / "email_merge_tool").mkdir(parents=True)
+    (tmp_path / "src" / "email_merge_tool" / "__init__.py").write_text('__version__ = "1.2.0"\n')
+    (tmp_path / "CHANGELOG.md").write_text(changelog, encoding="utf-8")
+    return tmp_path
+
+
+def test_release_check_accepts_a_prepared_release(tmp_path, capsys):
+    root = _root(tmp_path, "# Changelog\n\n## Unreleased\n\n## 1.2.0 - 2026-12-01\n\n- A fix.\n")
+    assert check_release.main(["v1.2.0"], root) == 0
     assert capsys.readouterr().out == ""
-    assert check_release.main([f"v{__version__}", "--notes"]) == 0
-    assert capsys.readouterr().out == check_release.release_notes(__version__)
+    assert check_release.main(["v1.2.0", "--notes"], root) == 0
+    assert capsys.readouterr().out == "- A fix.\n"
+
+
+def test_release_check_refuses_changes_left_under_unreleased(tmp_path):
+    root = _root(tmp_path, "# Changelog\n\n## Unreleased\n\n- New.\n\n## 1.2.0 - 2026-12-01\n\n- A fix.\n")
+    with pytest.raises(SystemExit, match="still lists changes under '## Unreleased'"):
+        check_release.main(["v1.2.0"], root)
 
 
 def test_release_check_refuses_another_tag():

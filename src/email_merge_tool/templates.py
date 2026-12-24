@@ -38,6 +38,7 @@ import difflib
 import functools
 import hashlib
 import html
+import importlib
 import itertools
 import json
 import re
@@ -80,6 +81,7 @@ _PLACEHOLDER = re.compile(
 
 # File name suffixes of HTML templates; any other file is plain text.
 _HTML_SUFFIXES = frozenset({".html", ".htm", ".xhtml"})
+_MARKDOWN_SUFFIXES = frozenset({".md", ".markdown"})
 
 # A web link in a template body, up to the first character that ends it in
 # text or in an HTML attribute.
@@ -734,6 +736,7 @@ class RenderedMessage:
     text: str
     html: str | None = None
     headers: dict[str, str] = field(default_factory=dict)
+    images: dict[str, Path] = field(default_factory=dict)  # Content-ID -> file shown by <img src="cid:...">
 
 
 @dataclass(frozen=True, init=False)
@@ -763,6 +766,9 @@ class Template:
             :data:`EXTRA_HEADERS` such as ``Feedback-ID``, and any ``X-``
             header; may contain placeholders.
         name: Label used for this template in logs and experiment assignments.
+        image_dir: Folder of the local images the HTML shows. An
+            ``<img src="logo.png">`` is then sent inside the message
+            (``cid:``), from a file in this folder or below it.
     """
 
     subject: str
@@ -770,6 +776,7 @@ class Template:
     html: str | None = None
     headers: Mapping[str, str] = field(default_factory=dict)
     name: str = "default"
+    image_dir: Path | None = None
 
     def __init__(
         self,
@@ -779,6 +786,7 @@ class Template:
         html: str | None = None,
         headers: Mapping[str, str] | None = None,
         name: str = "default",
+        image_dir: str | Path | None = None,
     ) -> None:
         if args:
             order = ("subject", "text", "html", "headers", "name")
@@ -835,13 +843,14 @@ class Template:
         object.__setattr__(self, "html", html)
         object.__setattr__(self, "headers", MappingProxyType(normalized))
         object.__setattr__(self, "name", name)
+        object.__setattr__(self, "image_dir", None if image_dir is None or html is None else Path(image_dir))
 
     def __hash__(self) -> int:
-        return hash((self.subject, self.text, self.html, tuple(self.headers.items()), self.name))
+        return hash((self.subject, self.text, self.html, tuple(self.headers.items()), self.name, self.image_dir))
 
     def __reduce__(self) -> tuple[Any, ...]:
         # A mappingproxy cannot be pickled or deep-copied; rebuild from a plain dict.
-        fields = {"subject": self.subject, "text": self.text, "html": self.html, "name": self.name}
+        fields = {k: getattr(self, k) for k in ("subject", "text", "html", "name", "image_dir")}
         return (_rebuild_template, (type(self), fields, dict(self.headers)))
 
     @property
@@ -894,6 +903,13 @@ class Template:
         if self.html is not None:
             issues += _html_issues(self.html, where)
             issues += _html_value_issues(self.html, where)
+            if self.image_dir is None:
+                for src in dict.fromkeys(src for _, _, src in _local_images(self.html)):
+                    note = (
+                        f"<img src={src!r}> has no web address, so recipients see no image; use an https: address, "
+                        "or image_dir= to send local images inside the message"
+                    )
+                    issues.append(Issue(None, "warning", note, where=where))
             if self.text is None and not html_to_text(self.html).strip():
                 note = (
                     "the plain-text part made from the HTML body is empty; add a text version, or check for an "
@@ -987,17 +1003,104 @@ class Template:
             raise TemplateError("the message body is empty once the placeholders are filled in")
         if self.text is not None and html_body is not None and not _shows_content(html_body):
             html_body = None  # blank for this row: clients would show it instead of the text
-        return RenderedMessage(to=to, subject=subject, text=text_body, html=html_body, headers=headers)
+        images: dict[str, Path] = {}
+        if html_body is not None and self.image_dir is not None:
+            html_body, images = _embed_images(html_body, self.image_dir)
+        return RenderedMessage(to=to, subject=subject, text=text_body, html=html_body, headers=headers, images=images)
 
 
 def template_sha256(tpl: Template) -> str:
     """A fingerprint of what a template sends: the SHA-256 (hex) of its subject, bodies and headers.
 
-    The name is left out, so renaming a template keeps its fingerprint. Send
-    logs and experiment records store it to show which version was sent.
+    The local images it embeds count too, by content. The name is left out,
+    so renaming a template keeps its fingerprint. Send logs and experiment
+    records store it to show which version was sent.
     """
-    content = {"subject": tpl.subject, "text": tpl.text, "html": tpl.html, "headers": dict(tpl.headers)}
+    content: dict[str, Any] = {
+        "subject": tpl.subject,
+        "text": tpl.text,
+        "html": tpl.html,
+        "headers": dict(tpl.headers),
+    }
+    images = {}
+    if tpl.html is not None and tpl.image_dir is not None:
+        for _, _, src in _local_images(tpl.html):
+            try:
+                images[src] = _file_sha256(_image_path(src, tpl.image_dir))
+            except (TemplateError, OSError):  # a placeholder in the name, or a file validation reports
+                continue
+    if images:
+        content["images"] = images
     return hashlib.sha256(json.dumps(content, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()
+
+
+def _local_images(markup: str) -> list[tuple[int, int, str]]:
+    """The ``src`` of each ``<img>`` that names a local file: its start and end offsets, and its value.
+
+    A value with a scheme (``https:``, ``cid:``, ``data:``), a ``//host``
+    address and an empty one are not local.
+    """
+    if "<img" not in markup.lower():
+        return []
+    scanner = _TagScanner(markup)
+    try:
+        scanner.feed(markup)
+        scanner.close()
+    except Exception:  # noqa: BLE001 - unreadable markup is left as it is
+        return []
+    found = []
+    for start, _, tag, written in scanner.scan_tags:
+        if tag != "img":
+            continue
+        for attribute in _ATTRIBUTE.finditer(written, len("<img")):
+            if attribute.group(1).lower() != "src":
+                continue
+            for group in (2, 3, 4):
+                if attribute.start(group) != -1:
+                    src = html.unescape(attribute.group(group)).strip()
+                    if src and not re.match(r"[A-Za-z][A-Za-z0-9+.-]+:|//|#", src):  # C:\\x.png is a (refused) path
+                        found.append((start + attribute.start(group), start + attribute.end(group), src))
+            break
+    return found
+
+
+def _image_path(src: str, image_dir: Path) -> Path:
+    """The file a local ``src`` names, which must be inside ``image_dir``."""
+    path = Path(urllib.parse.unquote(src))
+    root = image_dir.resolve()
+    target = (root / path).resolve()
+    if path.is_absolute() or path.drive or not target.is_relative_to(root):
+        raise TemplateError(f"image {src!r} is outside the template's folder ({image_dir}); put it in that folder")
+    if not target.is_file():
+        raise TemplateError(f"image not found: {target}; a local <img src> is read from the template's folder")
+    return target
+
+
+def _file_sha256(path: Path) -> str:
+    stat = path.stat()
+    return _hash_file(path, stat.st_mtime_ns, stat.st_size)
+
+
+@functools.lru_cache(maxsize=512)
+def _hash_file(path: Path, modified: int, size: int) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _embed_images(markup: str, image_dir: Path) -> tuple[str, dict[str, Path]]:
+    """``markup`` with each local image as ``cid:ID``, and the file of each ID.
+
+    An ID comes from the file's content, so an image used twice is sent once.
+    """
+    images: dict[str, Path] = {}
+    for start, end, src in reversed(_local_images(markup)):
+        path = _image_path(src, image_dir)
+        try:
+            cid = f"{_file_sha256(path)[:32]}@image"
+        except OSError as exc:
+            raise TemplateError(f"image {src!r} cannot be read: {exc}") from None
+        images[cid] = path
+        markup = f"{markup[:start]}cid:{cid}{markup[end:]}"
+    return markup, images
 
 
 def _rebuild_template(cls: type[Template], fields: dict[str, Any], headers: dict[str, str]) -> Template:
@@ -1069,7 +1172,11 @@ def load_template(
         Dear {first_name}, ...
 
     Files ending in ``.html``, ``.htm`` or ``.xhtml`` are treated as HTML
-    bodies; anything else is plain text. Pass ``html_path`` to pair a
+    bodies, and ``.md`` or ``.markdown`` as Markdown, which is converted to an
+    HTML body (this needs the ``markdown`` extra: ``pip install
+    "email-merge-tool[markdown]"``). Anything else is plain text. Local images
+    in the HTML (``<img src="logo.png">``) are read from the folder of the
+    HTML or Markdown file and sent inside the message. Pass ``html_path`` to pair a
     plain-text template with an HTML version (headers are read from ``path``).
     For template text held in a string, bytes or an open file, use
     :func:`parse_template`.
@@ -1094,9 +1201,11 @@ def load_template(
             "load_template takes a file name, and this looks like template text; use parse_template(text)"
         )
     path = Path(path)
-    fmt = "html" if path.suffix.lower() in _HTML_SUFFIXES else "text"
-    if html_path is not None and fmt == "html":
-        raise TemplateError("html_path was given but the main template is already HTML")
+    suffix = path.suffix.lower()
+    fmt = "html" if suffix in _HTML_SUFFIXES else "markdown" if suffix in _MARKDOWN_SUFFIXES else "text"
+    if html_path is not None and fmt != "text":
+        kind = "HTML" if fmt == "html" else "Markdown, which gives the HTML body"
+        raise TemplateError(f"html_path was given but the main template is already {kind}")
     return _parse(
         _read(path, encoding),
         str(path),
@@ -1105,6 +1214,7 @@ def load_template(
         html_label=str(html_path),
         subject=subject,
         name=name or path.stem,
+        image_dir=Path(html_path or path).parent,
     )
 
 
@@ -1114,8 +1224,9 @@ def parse_template(
     name: str = "default",
     html: str | bytes | IO[str] | IO[bytes] | None = None,
     subject: str | None = None,
-    format: Literal["text", "html"] = "text",
+    format: Literal["text", "html", "markdown"] = "text",
     encoding: str = "utf-8-sig",
+    image_dir: str | Path | None = None,
 ) -> Template:
     """Build a template from template text, as :func:`load_template` does from a file.
 
@@ -1133,16 +1244,19 @@ def parse_template(
             forms as ``source``. It may not have a header block.
         subject: Subject to use if the text has no ``Subject:`` header (see
             :func:`load_template`).
-        format: ``"text"`` for a plain-text body or ``"html"`` for an HTML
-            body.
+        format: ``"text"`` for a plain-text body, ``"html"`` for an HTML body
+            or ``"markdown"`` for Markdown (see :func:`load_template`).
         encoding: Encoding of bytes and binary files.
+        image_dir: Folder of the local images the HTML shows, which are then
+            sent inside the message. Do not set it for templates from people
+            you do not trust: they could name any file in it.
 
     Raises:
         TemplateError: the text cannot be decoded, or the template is not
             valid.
     """
-    if format not in ("text", "html"):
-        raise TemplateError(f"format must be 'text' or 'html', not {format!r}")
+    if format not in ("text", "html", "markdown"):
+        raise TemplateError(f"format must be 'text', 'html' or 'markdown', not {format!r}")
     label = f"template {name!r}"
     if html is not None and format != "text":
         raise TemplateError(f"{label}: html= pairs an HTML body with a text template, and format is {format!r}")
@@ -1155,23 +1269,60 @@ def parse_template(
         html_label=html_label,
         subject=subject,
         name=name,
+        image_dir=None if image_dir is None else Path(image_dir),
     )
 
 
 def _parse(
-    raw: str, label: str, *, fmt: str, html_raw: str | None, html_label: str, subject: str | None, name: str
+    raw: str,
+    label: str,
+    *,
+    fmt: str,
+    html_raw: str | None,
+    html_label: str,
+    subject: str | None,
+    name: str,
+    image_dir: Path | None,
 ) -> Template:
     """A template from its text: an optional header block, then the body in format ``fmt``."""
     headers, body = _split_header_block(raw, label, subject_given=subject is not None)
     subj = headers.pop("Subject", None) or subject
     if not subj:
         raise TemplateError(f"{label}: no subject; add a 'Subject:' line at the top or pass subject=")
-    text_body, html_body = (None, body) if fmt == "html" else (body, None)
+    if fmt == "markdown":
+        body = _markdown_to_html(body, label)
+    text_body, html_body = (body, None) if fmt == "text" else (None, body)
     if html_raw is not None:
         html_headers, html_body = _split_header_block(html_raw, html_label)
         if html_headers:
             raise TemplateError(f"{html_label}: put the headers in {label}, not in the HTML body")
-    return Template(subject=subj, text=text_body, html=html_body, headers=headers, name=name)
+    return Template(subject=subj, text=text_body, html=html_body, headers=headers, name=name, image_dir=image_dir)
+
+
+def _markdown_to_html(body: str, label: str) -> str:
+    """The HTML of a Markdown body, with its placeholders kept as written.
+
+    The conversion happens before placeholders are filled in, so a value with
+    ``*`` or ``[`` in it is shown as typed, and values are escaped as in any
+    HTML template.
+    """
+    try:
+        markdown = importlib.import_module("markdown")
+    except ImportError:
+        raise TemplateError(
+            f'{label}: Markdown templates need the markdown extra: pip install "email-merge-tool[markdown]"'
+        ) from None
+    key = "x"
+    while f"{key}0ph" in body:
+        key += "x"
+    written: list[str] = []
+
+    def hide(match: re.Match[str]) -> str:
+        written.append(match.group())
+        return f"{key}{len(written) - 1}ph"
+
+    converted: str = markdown.markdown(_PLACEHOLDER.sub(hide, body), extensions=["tables", "sane_lists"])
+    return re.sub(rf"{key}(\d+)ph", lambda match: written[int(match.group(1))], converted)
 
 
 def _read(path: Path, encoding: str) -> str:
