@@ -803,15 +803,17 @@ def mail_merge(
                 None,
                 "warning",
                 "sending without a log: a run that stops part-way cannot be resumed, and only the "
-                "report (exc.report on an error) says who was sent the message; pass log_path=",
+                "report (exc.report on an error) says who was sent the message; pass log_path= (--log)",
                 where="send log",
             )
         )
     if not sender and any("From" not in t.headers for t in tpls.values()):
-        issues.insert(0, Issue(None, "error", "no sender: pass sender= or add a 'From:' header to the template"))
+        issues.insert(
+            0, Issue(None, "error", "no sender: pass sender= (--from) or add a 'From:' header to the template")
+        )
     for tpl in tpls.values():
         if sender and tpl.headers.get("From", sender) != sender:
-            note = f"its From: {tpl.headers['From']!r} replaces sender={sender!r}"
+            note = f"its From: {tpl.headers['From']!r} replaces the sender given (--from), {sender!r}"
             issues.append(Issue(None, "warning", note, where=f"template {tpl.name!r}"))
         issues.extend(tpl.lint(records, allow_literal_braces=allow_literal_braces))
     if not allow_literal_braces:

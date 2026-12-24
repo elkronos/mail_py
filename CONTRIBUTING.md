@@ -26,7 +26,7 @@ type checks give the same answer on every machine.
 CI runs all of these:
 
 ```bash
-pytest
+pytest                           # a warning, such as an unclosed file, fails the test
 pytest --cov=email_merge_tool    # fails below 90% branch coverage (fail_under in pyproject.toml)
 ruff check . && ruff format --check .
 mypy                             # strict, settings in pyproject.toml
@@ -97,7 +97,8 @@ happened before.
 
 ## Provider presets
 
-A preset is one entry in `transport.PRESETS` (host, port, security). Add a test
+A preset is one entry in `transport.PRESETS` (host, port, security). If its user
+name is not the sender's address, describe it in `transport.SERVICE_LOGINS` too. Add a test
 that connects with it, a row in the provider table of
 `docs/guide/sending.md`, and the name in the `--service` row of `docs/cli.md`.
 

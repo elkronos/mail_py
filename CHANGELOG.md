@@ -3,7 +3,7 @@
 ## Unreleased
 
 ### Added
-- A [page on legal requirements](https://elkronos.github.io/mail_py/guide/legal/) (CAN-SPAM, CASL, GDPR) with an unsubscribe-endpoint checklist, installation steps for Windows, and recipes for cron and Task Scheduler.
+- A [trust model](https://elkronos.github.io/mail_py/guide/security/), a [guide for Python use and tests](https://elkronos.github.io/mail_py/guide/library/), and a [page on legal requirements](https://elkronos.github.io/mail_py/guide/legal/) (CAN-SPAM, CASL, GDPR) with an unsubscribe-endpoint checklist, installation steps for Windows, and recipes for cron and Task Scheduler.
 - `preflight()` checks a mailing and returns every error and warning instead of raising.
 - `should_stop` accepts a `threading.Event`, and waits between messages and retries end when the run is asked to stop.
 - `email-merge pseudonymize` and `pseudonymize_file()` copy a log or table with keyed pseudonyms for addresses, and `email-merge erase` and `erase_person()` remove one person. A new [privacy page](https://elkronos.github.io/mail_py/guide/privacy/) says what each output holds.

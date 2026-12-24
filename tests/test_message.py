@@ -511,7 +511,8 @@ def test_template_from_that_replaces_sender_is_reported(people):
     tpl = Template(subject="s", text="t", headers={"From": "Dean <dean@example.org>"}, name="memo")
     report = mail_merge(tpl, people, sender=SENDER)
     assert [str(i) for i in report.issues] == [
-        "warning: template 'memo': its From: 'Dean <dean@example.org>' replaces sender='Study Team <team@example.org>'"
+        "warning: template 'memo': its From: 'Dean <dean@example.org>' replaces the sender given (--from), "
+        "'Study Team <team@example.org>'"
     ]
     assert report.messages[0]["From"] == "Dean <dean@example.org>"
     assert mail_merge(Template(subject="s", text="t", headers={"From": SENDER}), people, sender=SENDER).issues == []

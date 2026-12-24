@@ -779,7 +779,7 @@ def test_sending_without_a_log_warns(people, fake_smtp, tmp_path):
 
     assert warned(mail_merge(TPL, people, sender=SENDER, dry_run=False, transport=gmail())) == [
         "warning: send log: sending without a log: a run that stops part-way cannot be resumed, and only the "
-        "report (exc.report on an error) says who was sent the message; pass log_path="
+        "report (exc.report on an error) says who was sent the message; pass log_path= (--log)"
     ]
     assert not warned(mail_merge(TPL, people, sender=SENDER, dry_run=False, transport=gmail(), log_path=tmp_path / "l"))
     assert not warned(mail_merge(TPL, people, sender=SENDER))

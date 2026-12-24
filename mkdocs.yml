@@ -35,8 +35,10 @@ nav:
       - Sending safely: guide/sending.md
       - Resume, limits and reminders: guide/resume.md
       - Deliverability: guide/deliverability.md
+      - Trust model: guide/security.md
       - Privacy: guide/privacy.md
       - Legal requirements: guide/legal.md
+      - Using it from Python: guide/library.md
       - Experiments (methodology): guide/experiments.md
   - Reference:
       - Command line: cli.md

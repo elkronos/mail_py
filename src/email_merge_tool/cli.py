@@ -80,6 +80,7 @@ examples:
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="email-merge",
+        usage="%(prog)s -t TEMPLATE [-t TEMPLATE ...] -d DATA [options]\n       %(prog)s --help",
         description="Personalized bulk email from a template and a CSV, Excel or JSON file, with validation, "
         "dry runs, resumable sending and randomized message experiments.",
         epilog=EPILOG,
