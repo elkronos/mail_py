@@ -38,7 +38,7 @@ from email.utils import getaddresses
 from pathlib import Path
 from typing import Any
 
-from ._files import fsync_dir, make_private_dir, open_private
+from ._files import fsync, fsync_dir, make_private_dir, open_private
 from .data import DataError, is_valid_address, normalize_address
 from .transport import _bounced
 
@@ -125,20 +125,29 @@ class SendLog:
             pass
         else:  # a whole line that lost only its newline
             _write_all(fd, b"\n")
-            os.fsync(fd)
+            fsync(fd)
             return
         text = _decode(fragment, first=start == 0)
+        if not text.strip():  # spaces, as an editor leaves them
+            _write_all(fd, b"\n")
+            fsync(fd)
+            return
         found = _salvage(text)
         if found is None and not _written_with_sending_records(data[:start]):
             raise DataError(_damaged(self.path, number, "cut short", text))
         os.ftruncate(fd, start)
-        os.fsync(fd)
         if isinstance(found, dict):
+            try:
+                self.write(**{k: v for k, v in found.items() if k != "timestamp"})
+            except BaseException:  # the fragment may be the only record of this message, so keep it
+                _write_all(fd, fragment)
+                fsync(fd)
+                raise
             logger.warning(
                 "removed an incomplete last line from %s; it names %s, now logged as uncertain", self.path, found["to"]
             )
-            self.write(**{k: v for k, v in found.items() if k != "timestamp"})
         else:
+            fsync(fd)
             logger.warning("removed an incomplete last line from %s: %r", self.path, text[:80])
 
     def write(self, **fields: Any) -> None:
@@ -158,7 +167,7 @@ class SendLog:
         size = os.fstat(fd).st_size
         try:
             _write_all(fd, line)
-            os.fsync(fd)
+            fsync(fd)
         except BaseException:
             try:
                 os.ftruncate(fd, size)

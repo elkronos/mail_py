@@ -1965,7 +1965,8 @@ def _refusals(returned: object, recipients: Collection[str] = ()) -> dict[str, t
     by one of the message's ``recipients`` (normalized), whatever its value:
     a ``[code, reply]`` list, a ``"550 5.1.1 ..."`` string, or anything else,
     whose ``repr`` is kept as the reply with no code. Other values, such as a
-    provider's response, and other entries say nothing about refusals.
+    provider's response, and other entries say nothing about refusals. A
+    reply with a 2xx code is an acceptance.
     """
     if not isinstance(returned, Mapping):
         return {}
@@ -1979,7 +1980,7 @@ def _refusals(returned: object, recipients: Collection[str] = ()) -> dict[str, t
                 continue
         if normalize_address(address) in recipients:
             found[address] = _refusal_reply(reply)
-    return found
+    return {address: reply for address, reply in found.items() if reply[0] is None or not 200 <= reply[0] < 300}
 
 
 def _refusal_reply(reply: object) -> tuple[int | None, str]:

@@ -56,6 +56,19 @@ def make_private_dir(path: Path) -> None:
     Path(path).mkdir(mode=0o700, parents=True, exist_ok=True)
 
 
+def fsync(fd: int) -> None:
+    """Flush a file to disk, on macOS out of the drive's cache too, which ``os.fsync`` leaves there."""
+    if sys.platform == "darwin":
+        import fcntl
+
+        try:
+            fcntl.fcntl(fd, fcntl.F_FULLFSYNC)
+            return
+        except OSError:  # a file system without it, such as a network share
+            pass
+    os.fsync(fd)
+
+
 def fsync_dir(path: Path) -> None:
     """Flush a directory's entries to disk, so a file created in it survives a power loss (POSIX only)."""
     if sys.platform == "win32":
@@ -88,7 +101,7 @@ def replace_private(path: Path, encoding: str = "utf-8", newline: str = "") -> I
         with os.fdopen(fd, "w", encoding=encoding, newline=newline) as handle:
             yield handle
             handle.flush()
-            os.fsync(handle.fileno())
+            fsync(handle.fileno())
         try:
             current = os.lstat(path)
         except FileNotFoundError:

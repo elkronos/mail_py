@@ -505,7 +505,8 @@ class _StopOnSignal:
 
     Used as ``should_stop``: calling it says whether a signal came. The
     handlers are installed only in the main thread and only while the
-    context is entered, and the previous ones are put back on exit.
+    context is entered, and the previous ones are put back on exit. A signal
+    the process was started to ignore, as SIGHUP under nohup, stays ignored.
     """
 
     def __init__(self) -> None:
@@ -517,7 +518,7 @@ class _StopOnSignal:
             return self
         for name in ("SIGINT", "SIGTERM", "SIGHUP", "SIGBREAK"):
             signum = getattr(signal, name, None)
-            if signum is None:
+            if signum is None or signal.getsignal(signum) is signal.SIG_IGN:  # ignored by nohup or a shell's &
                 continue
             try:
                 self._previous[signum] = signal.signal(signum, self._handle)

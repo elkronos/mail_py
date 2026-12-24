@@ -1,6 +1,16 @@
 import pytest
 
-from email_merge_tool.transport import _account_refusal, _bounced, _enhanced_status, _recipient_problem, _size_limit
+from email_merge_tool import PermanentSendError, SMTPConfig, SMTPTransport
+from email_merge_tool.message import build_message
+from email_merge_tool.templates import RenderedMessage as Rendered
+from email_merge_tool.transport import (
+    _account_refusal,
+    _bounced,
+    _enhanced_status,
+    _noted,
+    _recipient_problem,
+    _size_limit,
+)
 
 
 @pytest.mark.parametrize(
@@ -116,3 +126,29 @@ def test_size_limit_from_ehlo(features, limit):
         esmtp_features = features
 
     assert _size_limit(Connection()) == limit
+
+
+def test_an_interrupt_during_the_last_write_leaves_the_message_unconfirmed(fake_smtp):
+    transport = SMTPTransport(SMTPConfig("smtp.example.org", 587))
+    transport.open()
+    fake_smtp.failures = [("payload", KeyboardInterrupt())]
+    with pytest.raises(KeyboardInterrupt):
+        transport.send(build_message(Rendered("ann@example.org", "Hi", "Body\n"), sender="t@example.org"))
+    assert transport.unconfirmed and transport.transmitted
+
+
+@pytest.mark.parametrize(
+    ("reply", "refused"),
+    [
+        ("4.4.2 mx.example.org Error: timeout exceeded", False),
+        ("4.4.2 Message submission rate for this client has exceeded the configured limit", True),
+    ],
+)
+def test_an_idle_timeout_is_not_a_sending_limit(reply, refused):
+    assert (_account_refusal(421, reply) is not None) is refused
+
+
+def test_the_note_about_other_recipients_follows_one_mark():
+    assert str(_noted(PermanentSendError("Try later."), True)) == (
+        "Try later; the other recipients were sent the message"
+    )

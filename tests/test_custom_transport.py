@@ -19,6 +19,7 @@ from email_merge_tool import (
     read_log,
     sent_addresses,
 )
+from email_merge_tool.merge import _refusals
 
 TPL = Template(
     subject="Hello {first_name}", text="Dear {first_name},\nWelcome.\n", headers={"Bcc": "archive@example.org"}
@@ -231,3 +232,8 @@ def test_refusals_in_other_shapes_are_read(people):
     assert [(r.status, r.detail) for r in lee.results] == [
         ("sent", "some recipients refused: lee@example.org (452 mailbox full)")
     ]
+
+
+@pytest.mark.parametrize("reply", [(250, b"OK"), [250, "OK"], "250 2.1.5 OK"])
+def test_a_2xx_reply_for_the_recipient_is_an_acceptance(reply):
+    assert _refusals({"ann@example.org": reply}, {"ann@example.org"}) == {}

@@ -188,7 +188,8 @@ class Transport(Protocol):
       recipients. The row is ``sent``, or ``failed``/``bounced`` when its
       ``To`` address is among them. An entry keyed by one of the message's
       recipients is a refusal whatever its value (a ``[code, reply]`` list or
-      a ``"550 5.1.1 ..."`` string is read the same way). Other entries, and
+      a ``"550 5.1.1 ..."`` string is read the same way), except a 2xx code,
+      which means that recipient was accepted. Other entries, and
       return values that are not mappings (such as a provider's response),
       are ignored.
     * Raise :class:`PermanentSendError`: this message was not delivered; the
@@ -228,9 +229,12 @@ class _DataPhase:
     ``smtplib``'s ``sendmail`` calls the connection's ``data()`` method
     once MAIL and RCPT have succeeded, and ``data()`` writes twice: the DATA
     command, then the message ending in ``"\\r\\n.\\r\\n"``. Shadowing ``data()``
-    and ``send()`` on this one instance marks the moment the second write
-    completes. From then on the server may have the message. The socket
-    timeout is raised for the server's reply to it.
+    and ``send()`` on this one instance marks the second write as sent when it
+    starts. A write that fails with an OSError did not hand over the end of
+    the message, which clears the mark. An interrupt such as Ctrl-C can come
+    after the last bytes left, so it does not. While the mark is set the
+    server may have the message. The socket timeout is raised for the
+    server's reply to it.
     """
 
     def __init__(self, smtp: smtplib.SMTP, timeout: float | None) -> None:
@@ -254,10 +258,14 @@ class _DataPhase:
 
             def send(payload: Any) -> None:
                 nonlocal writes, sock, previous
-                original_send(payload)
                 writes += 1
-                if writes == 2:  # the DATA command, then the message itself
-                    self.sent = True
+                self.sent = writes == 2  # the DATA command, then the message itself
+                try:
+                    original_send(payload)
+                except OSError:
+                    self.sent = False
+                    raise
+                if writes == 2:
                     sock = getattr(smtp, "sock", None)
                     previous = sock.gettimeout() if sock is not None else None
                     if previous is not None:
@@ -367,7 +375,7 @@ _OTHERS = "; the other recipients were sent the message"
 def _noted(error: _E, delivered: bool) -> _E:
     """``error``, with :data:`_OTHERS` added to its text when ``delivered``; type and attributes are kept."""
     if delivered and error.args and isinstance(error.args[0], str) and not error.args[0].endswith(_OTHERS):
-        error.args = (error.args[0] + _OTHERS, *error.args[1:])
+        error.args = (error.args[0].rstrip(".") + _OTHERS, *error.args[1:])
     return error
 
 
@@ -390,6 +398,8 @@ def _temporary_open_failure(error: BaseException | None) -> bool:
 
 _ENHANCED_STATUS = re.compile(r"\s*([245])\.(\d{1,3})\.(\d{1,3})(?!\d)")
 _LIMIT_WORDS = re.compile(r"quota|\brate\b|ratelimit|\blimit|exceed|too many", re.IGNORECASE)
+# "timeout exceeded" (Postfix, for an idle connection) is not a sending limit.
+_TIMEOUT_WORDS = re.compile(r"time(?:d)?[ -]?(?:out|limit)(?:\s+limit)?(?:\s+exceeded)?", re.IGNORECASE)
 
 # Enhanced status (subject, detail) pairs that name the recipient's address or
 # mailbox (RFC 3463): bad, unknown or ambiguous address, moved, disabled, full.
@@ -421,7 +431,7 @@ def _account_refusal(code: int, text: str) -> str | None:
     if (
         subject in ("1", "2", "4", "7")
         and (subject, detail) not in _RECIPIENT_STATUSES | {("2", "3")}  # 5.2.3: one message is too long
-        and _LIMIT_WORDS.search(text)
+        and _LIMIT_WORDS.search(_TIMEOUT_WORDS.sub("", text))
     ):  # such as Microsoft's "550 5.1.90 ... daily limit for message recipients"
         return "It limits how much this account may send; continue later, or send more slowly."
     return None

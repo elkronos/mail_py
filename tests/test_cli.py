@@ -5,6 +5,7 @@ import sys
 
 import pytest
 
+from email_merge_tool import cli
 from email_merge_tool.cli import main
 
 
@@ -551,3 +552,15 @@ def test_strict_exclude_option(files, capsys):
     assert "warning: row 1: Cc: left out optout@example.org" in capsys.readouterr().err
     assert main([*base, "--exclude", str(files / "optouts.txt"), "--strict-exclude"]) == 2
     assert "row 1: Cc holds optout@example.org, which is excluded" in capsys.readouterr().err
+
+
+@pytest.mark.skipif(not hasattr(signal, "SIGHUP"), reason="POSIX signals")
+def test_a_signal_ignored_at_startup_stays_ignored():
+    before = signal.signal(signal.SIGHUP, signal.SIG_IGN)  # as nohup does
+    try:
+        with cli._StopOnSignal() as stop:
+            assert signal.getsignal(signal.SIGHUP) is signal.SIG_IGN
+            signal.raise_signal(signal.SIGHUP)
+        assert not stop()
+    finally:
+        signal.signal(signal.SIGHUP, before)

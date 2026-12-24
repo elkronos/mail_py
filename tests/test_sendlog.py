@@ -223,3 +223,26 @@ def test_the_template_fingerprint_leaves_out_the_name():
     renamed = Template(subject=TPL.subject, text=TPL.text, name="other")
     assert template_sha256(renamed) == template_sha256(TPL)
     assert template_sha256(Template(subject="Hello", text=TPL.text)) != template_sha256(TPL)
+
+
+def test_a_torn_line_is_kept_when_its_replacement_cannot_be_written(tmp_path, monkeypatch):
+    log = tmp_path / "log.jsonl"
+    content = line(to="ann@example.org", status="sent") + b'{"to": "bo@example.org", "sta'
+    log.write_bytes(content)
+
+    def full(self, **fields):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(SendLog, "write", full)
+    with SendLog(log) as opened, pytest.raises(OSError, match="No space"):
+        opened.lock()
+    assert log.read_bytes() == content
+
+
+def test_a_last_line_of_spaces_is_accepted(tmp_path):
+    log = tmp_path / "log.jsonl"
+    log.write_bytes(line(to="ann@example.org", status="sent") + b"  ")
+    with SendLog(log) as opened:
+        opened.lock()
+        opened.write(to="bo@example.org", status="sent")
+    assert sent_addresses(log) == {"ann@example.org", "bo@example.org"}
