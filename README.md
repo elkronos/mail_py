@@ -4,7 +4,7 @@
 [![Docs](https://github.com/elkronos/mail_py/actions/workflows/docs.yml/badge.svg)](https://elkronos.github.io/mail_py/)
 
 **Careful, reproducible mail merge for Python.** Write one template, point it at
-a CSV or JSON file, and send each person a personalized message. The tool
+a CSV, Excel or JSON file, and send each person a personalized message. The tool
 validates everything before anything is sent, refuses to repeat a send unless
 you resume it, and supports randomized message experiments.
 
@@ -19,12 +19,13 @@ you resume it, and supports randomized message experiments.
 - **Reminder waves** that skip people who already responded.
 - **Safe by default.** HTML-escaped values, header-injection blocking, verified TLS, and no passwords on the command line.
 - **Deliverability built in.** Plain-text alternatives, `List-Unsubscribe` and RFC 8058 one-click headers, and rate limiting.
-- Gmail, Outlook and Microsoft 365, or any SMTP server. **No dependencies** beyond the standard library (Python 3.10+).
+- **Test sends, bounce lists, reports and erasure** from the command line.
+- Gmail, Microsoft 365 (OAuth2), sending services, or any SMTP server. **No dependencies** beyond the standard library (Python 3.10+).
 
 ## Install
 
 ```bash
-pip install git+https://github.com/elkronos/mail_py
+pip install https://github.com/elkronos/mail_py/archive/refs/heads/main.zip
 ```
 
 ## Quick start
@@ -57,7 +58,6 @@ email-merge -t invite.txt -d people.csv --from "Events <events@example.org>"
 Send, with a log so an interrupted run can be resumed:
 
 ```bash
-export EMAIL_MERGE_PASSWORD='your-gmail-app-password'
 email-merge -t invite.txt -d people.csv --from you@gmail.com --service gmail --send --log invite.jsonl
 ```
 

@@ -22,8 +22,8 @@ The HTML file contains only the body:
 The CSS braces (`body { ... }`) are left alone. Only `{identifier}` with no
 spaces counts as a placeholder, so you don't need to escape CSS.
 
-The message is sent as `multipart/alternative`: mail clients show the HTML, and
-screen readers, text-only clients and some spam filters use the text part.
+The message is sent as `multipart/alternative`: mail clients show the HTML, which is also what their screen-reader users
+hear, and text-only clients, watches and some spam filters use the text part.
 If you only write HTML, a text version is generated automatically, with links
 kept as `text (url)`. Writing your own text version gives better results.
 
@@ -44,8 +44,8 @@ covers when a web address is the better choice.
 link. `one_click_unsubscribe=True` adds `List-Unsubscribe-Post:
 List-Unsubscribe=One-Click` (RFC 8058). Gmail and Yahoo have required both
 headers from bulk senders since 2024. Your web endpoint must accept a `POST` to
-that URL and unsubscribe the person without further interaction. See
-[Deliverability](../guide/deliverability.md).
+that URL and unsubscribe the person without further interaction. See the
+[endpoint checklist](../guide/legal.md#unsubscribe-endpoint-checklist).
 
 ## HTML escaping protects you from your data
 

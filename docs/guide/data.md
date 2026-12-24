@@ -87,8 +87,8 @@ just the first, so you can fix them all in one pass.
 
 Rows the run skips (an exclusion list names them, or the send log records
 them on resume) are checked for duplicate addresses only, and an empty or
-invalid address there is a warning. Errors and warnings give the row's number and, for a file, the
-line it starts on: `row 2 (line 5)`.
+invalid address there is a warning. Errors and warnings give the row's
+number and, for a file, the line it starts on: `row 2 (line 5)`.
 
 !!! note "What address validation can and can't do"
     The check is **syntactic**. The value is parsed the way the message's
@@ -102,8 +102,10 @@ line it starts on: `row 2 (line 5)`.
     them needs SMTPUTF8. The part after the `@` must be a domain name made of
     letters, digits and hyphens, so `ann@x.org|2024` and `'ann@x.org'` (Excel's
     text prefix) are rejected, as are invisible characters such as a
-    zero-width space and control characters such as ESC or U+0085. It can't tell whether a mailbox exists. Only delivery (and bounces) can,
-    and "verifying" addresses by probing mail servers is unreliable and
+    zero-width space and control characters such as ESC or U+0085.
+
+    The check can't tell whether a mailbox exists. Only delivery (and bounces)
+    can, and "verifying" addresses by probing mail servers is unreliable and
     frowned upon by providers.
 
 ## Choosing recipients

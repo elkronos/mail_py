@@ -37,12 +37,14 @@ Microsoft is ending password logins ("basic authentication") for SMTP:
 
 - **Outlook.com, Hotmail and Live** accounts stopped accepting them in
   September 2024. Log in with an [OAuth2 token](#oauth2-tokens).
-- **Microsoft 365** (Exchange Online): Microsoft has announced that password
-  logins for SMTP will be off by default for existing tenants at the end of
-  December 2026, that administrators can turn them back on for a time, and
-  that new tenants will not have them. The dates have moved before, so check
-  the Exchange Team blog. SMTP AUTH must also be enabled for the mailbox,
-  which many tenants turn off.
+- **Microsoft 365** (Exchange Online) turns them off by default for existing
+  organizations at the end of December 2026. Administrators can turn them
+  back on for a time, and Microsoft offered an exemption for up to 50
+  mailboxes until the end of March 2027. It plans to announce the final date
+  in the second half of 2027. The dates have moved before, so check the
+  [Exchange Team's timeline](https://techcommunity.microsoft.com/blog/exchange/updated-exchange-online-smtp-auth-basic-authentication-deprecation-timeline/4489835).
+  SMTP AUTH must also be enabled for the mailbox, which many organizations
+  turn off.
 
 A login that ends with a `535` reply is usually one of these. Besides
 OAuth2, your organization's SMTP relay or a sending service works.

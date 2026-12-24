@@ -1,6 +1,7 @@
 """Experiments run through mail_merge: the assignment table is kept, checked and written at the right time."""
 
 import csv
+import io
 import json
 import smtplib
 
@@ -50,7 +51,7 @@ def arms(path):
 def test_table_columns_and_design_record(tmp_path):
     path = tmp_path / "assignments.csv"
     run(panel(8), path, weights=[2, 1])
-    header = next(csv.reader(path.open(encoding="utf-8", newline="")))
+    header = next(csv.reader(io.StringIO(path.read_bytes().decode("utf-8"), newline="")))
     assert header == ["address", "variant", "dept", "seed", "block", "status"]
     record = json.loads(design_path(path).read_text(encoding="utf-8"))
     assert record["arms"] == ["control", "personal"]
@@ -401,7 +402,7 @@ def test_id_in_log_and_table(tmp_path, fake_smtp):
     assert [r.id for r in report.results] == ["id0", "id1", "id2", "id3"]
     messages = [r for r in log_records(log) if r.get("type") in (None, "message", "sending")]
     assert len(messages) == 8 and all(r["id"] == f"id{r['to'][1]}" for r in messages)
-    header = next(csv.reader(path.open(encoding="utf-8", newline="")))
+    header = next(csv.reader(io.StringIO(path.read_bytes().decode("utf-8"), newline="")))
     assert header == ["id", "variant", "dept", "seed", "block", "status"]
     assert "@" not in path.read_text(encoding="utf-8")
     assert {r["id"]: r["status"] for r in read_assignments(path)} == {f"id{i}": "sent" for i in range(4)}
@@ -443,7 +444,7 @@ def test_cluster_members_share_an_arm_and_new_members_join_it(tmp_path):
     for a in report.assignments:
         assert arm_of.setdefault(a.cluster, a.variant) == a.variant
     assert sorted(arm_of.values()) == ["control"] * 3 + ["personal"] * 3
-    header = next(csv.reader(path.open(encoding="utf-8", newline="")))
+    header = next(csv.reader(io.StringIO(path.read_bytes().decode("utf-8"), newline="")))
     assert header == ["address", "cluster", "variant", "dept", "seed", "block", "status"]
     joining = {"email": "t0new@example.org", "first_name": "X", "dept": "bio", "team": "T0"}
     report = run([*team_rows(6), joining], path, cluster_field="team")

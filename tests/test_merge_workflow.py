@@ -80,6 +80,7 @@ def test_dry_run_transport_reports_a_message_it_cannot_write(people, tmp_path, m
     transport = DryRunTransport(tmp_path / "out")
     with pytest.raises(FatalSendError, match="cannot write"):
         transport.send(report.messages[0])
+    transport.close()
 
 
 def test_near_miss_placeholder_stops_the_run(people, fake_smtp):

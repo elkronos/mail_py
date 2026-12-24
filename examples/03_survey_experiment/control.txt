@@ -10,3 +10,7 @@ Take the survey: https://survey.example.edu/s/climate
 
 Thank you,
 Faculty Affairs survey team
+
+You receive this because you work in {department}. Faculty Affairs,
+Example University, 1 Campus Way, Example City. To get no more messages about
+this survey, reply with "stop".

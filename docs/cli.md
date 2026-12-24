@@ -2,11 +2,10 @@
 
 ```text
 email-merge -t TEMPLATE [-t TEMPLATE ...] -d DATA [options]
-python -m email_merge_tool ...           # equivalent
 ```
 
 Without `--send`, the command validates everything, prints the first message
-(`--preview N` for more), and optionally saves all of them with
+of each template (`--preview N` for more), and optionally saves all of them with
 `--output-dir`. With `--send`, it runs the same validation, asks you to type
 `yes` (unless `--yes`), and then sends.
 
@@ -260,3 +259,33 @@ email-merge -t reminder.txt -d panel.csv --from me@example.edu --only-sent-in in
 email-merge -t reminder.txt -d panel.csv --from me@example.edu --exclude responded.txt --exclude optouts.txt \
     --attachment-field certificate_path
 ```
+
+### Scheduled runs
+
+A mailing larger than the daily limit can continue every day until everyone
+has it. Do the first run by hand, then schedule the same command with
+`--resume`. It needs `--yes` and a password source, because nobody is there to
+answer.
+
+With cron, at 08:05 every day (`crontab -e`):
+
+```text
+5 8 * * * cd /home/me/mailing && /home/me/mail/bin/email-merge -t invite.txt -d people.csv --config mail.ini --daily-limit 450 --log invite.jsonl --resume --send --yes >> run.txt 2>&1
+```
+
+With Task Scheduler, save this as `run.cmd` in the mailing's folder:
+
+```bat
+cd /d C:\Users\me\mailing
+C:\Users\me\mail\Scripts\email-merge.exe -t invite.txt -d people.csv --config mail.ini --daily-limit 450 --log invite.jsonl --resume --send --yes >> run.txt 2>&1
+```
+
+and schedule it from the Command Prompt:
+
+```bat
+schtasks /create /tn "Invite mailing" /tr C:\Users\me\mailing\run.cmd /sc daily /st 08:05
+```
+
+`mail.ini` is a [settings file](#settings-file) that names the server, the
+sender and a `password-file`. When everyone has the message, the run sends
+nothing and exits with code 0; remove the schedule then.

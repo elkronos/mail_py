@@ -1,5 +1,6 @@
 import csv
 import hashlib
+import io
 import json
 import random
 from collections import Counter
@@ -75,7 +76,7 @@ def test_write_assignments(tmp_path):
     result = assign_variants(make(4), ["A", "B"], seed=9, strata="grp")
     path = tmp_path / "a.csv"
     write_assignments(path, result, seed=9, strata="grp")
-    rows = list(csv.DictReader(path.open(encoding="utf-8")))
+    rows = list(csv.DictReader(io.StringIO(path.read_bytes().decode("utf-8"), newline="")))
     assert list(rows[0]) == ["address", "variant", "grp", "seed", "block", "status"]
     assert len(rows) == 4 and rows[0]["seed"] == "9" and {r["status"] for r in rows} == {"not_sent"}
     record = json.loads(design_path(path).read_text(encoding="utf-8"))
@@ -153,14 +154,14 @@ def test_formula_cells_are_guarded_and_read_back(tmp_path):
     result = assign_variants(rows, ["A", "B"], seed=1, strata="g")
     path = tmp_path / "a.csv"
     write_assignments(path, result, seed=1, strata="g")
-    raw = list(csv.reader(path.open(encoding="utf-8", newline="")))
+    raw = list(csv.reader(io.StringIO(path.read_bytes().decode("utf-8"), newline="")))
     assert [r[0] for r in raw[1:]] == ["'=1+1@example.org", "b@example.org", "c@example.org", "d@example.org"]
     assert [r[2] for r in raw[1:]] == ["'@SUM(1)", "'-3", "''q", "plain"]
     back = read_assignments(path)
     assert [r["address"] for r in back] == ["=1+1@example.org", "b@example.org", "c@example.org", "d@example.org"]
     assert [r["g"] for r in back] == ["@SUM(1)", "-3", "'q", "plain"]
     write_assignments(path, result, seed=1, strata="g", excel_safe=False, overwrite=True)
-    raw = list(csv.reader(path.open(encoding="utf-8", newline="")))
+    raw = list(csv.reader(io.StringIO(path.read_bytes().decode("utf-8"), newline="")))
     assert [r[2] for r in raw[1:]] == ["@SUM(1)", "-3", "'q", "plain"]
     assert [r["g"] for r in read_assignments(path)] == ["@SUM(1)", "-3", "'q", "plain"]
 

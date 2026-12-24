@@ -270,6 +270,7 @@ def test_internationalized_domain_is_written_as_utf8(tmp_path):
     transport = DryRunTransport(tmp_path)
     transport.open()
     transport.send(message)
+    transport.close()
     (eml,) = tmp_path.glob("*.eml")
     data = eml.read_bytes()
     assert "From: Ann <ann@münchen.de>\r\n".encode() in data and "Subject: Grüße\r\n".encode() in data

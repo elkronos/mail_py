@@ -3,6 +3,7 @@
 ## Unreleased
 
 ### Added
+- A [page on legal requirements](https://elkronos.github.io/mail_py/guide/legal/) (CAN-SPAM, CASL, GDPR) with an unsubscribe-endpoint checklist, installation steps for Windows, and recipes for cron and Task Scheduler.
 - `preflight()` checks a mailing and returns every error and warning instead of raising.
 - `should_stop` accepts a `threading.Event`, and waits between messages and retries end when the run is asked to stop.
 - `email-merge pseudonymize` and `pseudonymize_file()` copy a log or table with keyed pseudonyms for addresses, and `email-merge erase` and `erase_person()` remove one person. A new [privacy page](https://elkronos.github.io/mail_py/guide/privacy/) says what each output holds.
@@ -130,6 +131,7 @@
 - The survey example's `analyze.py` reads the table with `read_assignments` and the arms and strata from its design record, matches responders with the tool's address parser (a line such as `Bo Chen <bo1@example.edu>` used to be missed), prints the rates per stratum, adds a stratum-weighted difference next to the pooled one, leaves out people recorded as `excluded`, lists responders who are not in the table, and exits with 1 and "run wave1.py first" when there is no table. It used to have the arm names written into it. `wave1.py` prints `report.balance()`, and the example's table and design record are in the repository.
 
 ### Changed
+- The example templates say who is writing, why, and how to stop, and the accessibility checklist is longer.
 - A file attached to every message is read and encoded once, and its content is held in memory once.
 - No wait between retries is longer than 5 minutes.
 - A `DataError` from validation carries the warnings too (`exc.warnings`), and `min_interval` is range-checked.

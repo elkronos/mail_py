@@ -72,6 +72,7 @@ include = ["src", "tests", "docs", "examples", "README.md", "LICENSE", "CHANGELO
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-ra"
+filterwarnings = ["error"]
 
 [tool.ruff]
 line-length = 120

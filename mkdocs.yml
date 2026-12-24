@@ -36,6 +36,7 @@ nav:
       - Resume, limits and reminders: guide/resume.md
       - Deliverability: guide/deliverability.md
       - Privacy: guide/privacy.md
+      - Legal requirements: guide/legal.md
       - Experiments (methodology): guide/experiments.md
   - Reference:
       - Command line: cli.md

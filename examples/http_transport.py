@@ -59,7 +59,8 @@ class HTTPTransport:
                     response.read()
                 return None
             except urllib.error.HTTPError as exc:  # the API answered with an error status
-                reply = exc.read().decode("utf-8", "replace")
+                with exc:
+                    reply = exc.read().decode("utf-8", "replace")
                 if exc.code in (401, 403):
                     raise FatalSendError(f"the API refused the key ({exc.code} {reply})") from exc
                 if exc.code >= 500 and exc.code != 503:  # it may have accepted the message before failing

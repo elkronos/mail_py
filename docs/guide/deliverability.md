@@ -10,7 +10,7 @@ decided outside this tool, but the tool does its part and makes the rest easy.
 | --- | --- | --- |
 | `Date` and `Message-ID` on every message. The date is the moment each message is sent, in UTC, and the ID is random and uses the `From` domain | Required or expected by RFC 5322, and missing or hours-old ones are a spam signal | RFC 5322 §3.6 |
 | 7-bit bodies, never base64 for ASCII text, lines of at most 76 characters (see [encodings](templates.md#how-messages-are-encoded)) | Strict gateways and validators flag longer lines, and filters penalize needless base64 | RFC 2045 §6.7 |
-| Plain-text part with every HTML message (`multipart/alternative`) | Accessibility (screen readers, text clients), and HTML-only mail scores worse with filters | RFC 2046 §5.1.4 |
+| Plain-text part with every HTML message (`multipart/alternative`) | Text-only mail clients, watches and notification previews show it, and HTML-only mail scores worse with filters | RFC 2046 §5.1.4 |
 | `List-Unsubscribe` with per-recipient values | Lets mail clients show an "Unsubscribe" button | RFC 2369 |
 | `List-Unsubscribe-Post: List-Unsubscribe=One-Click` | One-click unsubscribe, required by Gmail and Yahoo for bulk senders since 2024 | RFC 8058 |
 | Rate limiting (default 20/min) and a daily `--limit` | Bursts and quota overruns trigger throttling and blocks | provider sending limits |
@@ -36,7 +36,7 @@ validation for its row.
 ## What you must set up (outside this tool)
 
 1. **SPF, DKIM and DMARC** for your sending domain (RFC 7208, RFC 6376,
-   RFC 7489). Gmail's sender guidelines require all three for bulk senders
+   RFC 9989). Gmail's sender guidelines require all three for bulk senders
    (about 5,000+ messages a day to Gmail), and SPF or DKIM for everyone. If you
    send through Gmail, Microsoft 365 or a transactional service using *their*
    domain setup, these are usually handled for you. With your own domain, your
@@ -44,15 +44,15 @@ validation for its row.
 2. **Send from an address you own**, matching the SMTP account. Many servers
    reject or rewrite a mismatched `From`.
 3. **Consent and a working unsubscribe.** Only mail people who expect it, and
-   honor opt-outs promptly (Gmail's guidelines say within two days). Keep a
-   suppression list and pass it with `--exclude`. Laws such as CAN-SPAM (US),
-   CASL (Canada) and the GDPR/ePrivacy rules (EU/UK) apply to many mailings,
-   and research ethics boards often have their own rules on contact frequency.
-4. **Keep spam complaints low.** Gmail asks bulk senders to stay below a 0.3%
-   spam-report rate. Clear subjects, a recognizable sender and expected
+   honor opt-outs promptly (Gmail's guidelines say within 48 hours). Keep a
+   suppression list and pass it with `--exclude`. See the
+   [legal summary](legal.md). Research ethics boards often have their own
+   rules on contact frequency.
+4. **Keep spam complaints low.** Gmail asks senders to stay below a 0.1%
+   spam-report rate and never reach 0.3%. Clear subjects, a recognizable sender and expected
    content matter more than any header.
 5. **Test first.** Send to yourself and a colleague on a different provider
-   and check the spam folder before the real run. A dry run with
+   with [`--test-to`](../cli.md#test-first) and check the spam folder before the real run. A dry run with
    `--output-dir` shows the exact bytes that will be sent.
 
 ## Message size and clipping
@@ -66,11 +66,18 @@ the usual causes.
 
 ## Accessibility checklist for HTML mail
 
-Validation warns about the first three of these (see
+Screen readers read the HTML part in the mail clients most people use, so the
+plain-text part does not make up for an inaccessible HTML part. Validation
+warns about the first three of these (see
 [checks before sending](templates.md#checks-before-sending)).
 
-- Set `<html lang="...">`, and use real headings and text, not text inside images.
-- Give every image an `alt` (`alt=""` for decorative ones), and keep link text meaningful ("Read the report", not "click here").
+- Set `<html lang="...">`, so a screen reader uses the right voice.
+- Give every image an `alt` (`alt=""` for decorative ones).
 - Mark layout tables with `role="presentation"`, so screen readers do not announce their rows and columns.
-- Keep good contrast, and remember many clients strip `<style>` blocks, so critical styling should be inline.
-- Always provide the plain-text version (automatic if you omit it, better if you write it).
+- Use real headings (`<h1>`, `<h2>`) in order, and real text, not text inside images.
+- Write link text that makes sense on its own ("Read the report", not "click here"), and underline links, so color is not the only sign.
+- Give text a contrast of at least 4.5:1 against its background (WCAG 2.2, 1.4.3), in dark mode too.
+- Use at least 14 px for body text, and left-align it.
+- Keep the reading order of the source the same as on screen, with one column where you can.
+- Put critical styles inline, because many clients strip `<style>` blocks.
+- Write the plain-text version yourself. It is made for you if you leave it out, but a written one reads better.
