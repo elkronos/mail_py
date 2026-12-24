@@ -72,7 +72,11 @@ include = ["src", "tests", "docs", "examples", "README.md", "LICENSE", "CHANGELO
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-ra"
-filterwarnings = ["error"]
+filterwarnings = [
+    "error",
+    "ignore::DeprecationWarning",  # in other packages, which new Python versions break first
+    "error::DeprecationWarning:email_merge_tool",
+]
 
 [tool.ruff]
 line-length = 120
