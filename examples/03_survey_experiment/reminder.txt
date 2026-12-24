@@ -9,3 +9,6 @@ have already responded, thank you, and please ignore this message.
 Take the survey: https://survey.example.edu/s/climate
 
 Faculty Affairs survey team
+
+To get no more messages about this survey, reply with "stop".
+Example University, 1 Campus Way, Example City

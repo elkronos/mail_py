@@ -2,20 +2,40 @@
 
 ## Install
 
-Python 3.10 or newer is required. There are no other dependencies.
+Python 3.10 or newer is required. There are no other dependencies. A virtual
+environment keeps the tool apart from your other Python packages.
+
+On Linux and macOS:
 
 ```bash
-pip install git+https://github.com/elkronos/mail_py
-# or, from a clone of the repository:
-pip install -e .
-```
-
-Check the installation:
-
-```bash
+python3 -m venv mail
+source mail/bin/activate
+pip install https://github.com/elkronos/mail_py/archive/refs/heads/main.zip
 email-merge --version
-python -m email_merge_tool --help     # same thing
 ```
+
+On Windows, in PowerShell:
+
+```powershell
+py -m venv mail
+mail\Scripts\Activate.ps1
+pip install https://github.com/elkronos/mail_py/archive/refs/heads/main.zip
+email-merge --version
+```
+
+If PowerShell refuses to run `Activate.ps1`, use the Command Prompt and
+`mail\Scripts\activate.bat`, or skip activation and call
+`mail\Scripts\email-merge.exe` directly.
+
+The address ends in `.zip`, so Git is not needed. Activate the environment
+again in each new terminal. If `email-merge` is not found,
+`python -m email_merge_tool` runs the same program.
+
+!!! tip "Commands on Windows"
+    The examples in these pages use `\` to continue a command on the next
+    line. In PowerShell write a backtick (`` ` ``) there, in the Command Prompt
+    a `^`, or put the command on one line. Quote values with double quotes.
+    A `%` in a Command Prompt batch file is written `%%`.
 
 ## Five-minute dry run
 
@@ -62,23 +82,23 @@ python -m email_merge_tool --help     # same thing
     Dry run: 2 message(s) ready. Nothing was sent; add --send to deliver.
     ```
 
-    Add `--output-dir outbox` to save every message as a `.eml` file you can
-    open in your mail client.
+    Add `--output-dir outbox` to save every message, then open
+    `outbox/email-merge-index.html` in a browser to read them all.
 
 4. **Send** once the preview looks right:
 
     ```bash
-    export EMAIL_MERGE_PASSWORD='your-app-password'   # or you'll be prompted
-    email-merge -t invite.txt -d people.csv --from you@gmail.com \
-        --service gmail --send --log sent.jsonl
+    email-merge -t invite.txt -d people.csv --from you@gmail.com --service gmail --send --log sent.jsonl
     ```
 
-    You'll be asked to confirm with `yes`. Messages go out at up to 20 per
+    You'll be asked for the password, then to confirm with `yes`. To send
+    yourself a copy first, see [Test first](cli.md#test-first); to run without
+    typing the password, see [Passwords](cli.md#passwords). Messages go out at up to 20 per
     minute by default (`--rate`).
 
 !!! warning "Gmail and Microsoft accounts"
     Gmail only accepts an **app password** for SMTP, not your normal password.
-    Microsoft is retiring password-based SMTP. See [Sending safely](guide/sending.md).
+    Microsoft is ending password logins for SMTP. See [Sending safely](guide/sending.md).
 
 ## The same thing in Python
 

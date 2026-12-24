@@ -1,0 +1,2 @@
+# The example assignment table is compared byte for byte with a regenerated one.
+examples/03_survey_experiment/assignments.csv -text

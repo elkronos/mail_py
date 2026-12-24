@@ -22,20 +22,23 @@ email-merge-tool deliberately keeps the template language minimal and the
 feature set focused. Choose another tool when you need:
 
 - **Template logic** (conditionals, loops, filters): `mailmerge` or `redmail`,
-  which use Jinja2.
-- **OAuth2 login** (for example, Microsoft 365 tenants without password SMTP,
-  or the Gmail API): `redmail` with a custom SMTP setup, or a provider SDK.
-- **Inline images** embedded with `cid:` references, or charts in the message body: `redmail`.
-- **Very large volumes** (tens of thousands of messages or more), bounce
-  processing, open and click analytics, or list management: a transactional
+  which use Jinja2. To move a mailmerge or Jinja template the other way, see
+  [coming from other tools](guide/templates.md#coming-from-other-tools):
+  `{{first_name}}` becomes `{first_name}`, and validation points out
+  placeholders written in the other syntax.
+- **The Gmail API or Microsoft Graph** instead of SMTP: a provider SDK. OAuth2 over SMTP [works here](guide/sending.md#oauth2-tokens).
+- **Charts** drawn from a DataFrame in the message body: `redmail`.
+- **Very large volumes** (tens of thousands of messages or more), open
+  and click analytics, or list management: a transactional
   or marketing email service. You can still use this tool's
   `assign_variants` for the experimental design.
 
 ## Limitations to know about
 
 - Messages are built in memory before sending, so every message is validated
-  up front. With large per-recipient attachments and long lists, that uses a
-  lot of memory.
-- Bounces that arrive later by email (asynchronous bounces) aren't collected.
-  Only rejections during the SMTP conversation are logged as `failed`.
-- There is no built-in scheduling. Use cron or Task Scheduler with `--resume --limit`, after a first run without `--resume`.
+  up front and what you checked is what goes out. A file attached to everyone
+  is held once, but large per-recipient attachments and long lists use a lot
+  of memory.
+- Bounces that arrive later by email are not collected automatically. Save them
+  and run [`email-merge bounces`](cli.md#command-bounces) to list the addresses.
+- There is no built-in scheduling. Use [cron or Task Scheduler](cli.md#scheduled-runs).

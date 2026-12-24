@@ -1,0 +1,59 @@
+name: Bug report
+description: Something does not work as the documentation says.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Do not post real addresses, passwords, app passwords, tokens or message bodies; use example.org addresses.
+        Report security problems privately, as [SECURITY.md](https://github.com/elkronos/mail_py/security/policy) describes.
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened
+      description: The output or behavior you saw.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What you expected
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: The command or code, a minimal template, and two or three made-up data rows.
+  - type: textarea
+    id: output
+    attributes:
+      label: Output
+      description: Error messages or log lines, with addresses replaced.
+      render: text
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: The output of `email-merge --version`.
+    validations:
+      required: true
+  - type: input
+    id: python
+    attributes:
+      label: Python version and operating system
+      placeholder: Python 3.12, Windows 11
+    validations:
+      required: true
+  - type: input
+    id: provider
+    attributes:
+      label: SMTP provider
+      placeholder: Gmail, Microsoft 365, a university relay, ...
+  - type: checkboxes
+    id: redacted
+    attributes:
+      label: Personal data
+      options:
+        - label: I removed real addresses, names, passwords and message bodies from this report.
+          required: true

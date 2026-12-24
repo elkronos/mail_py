@@ -4,7 +4,7 @@
 [![Docs](https://github.com/elkronos/mail_py/actions/workflows/docs.yml/badge.svg)](https://elkronos.github.io/mail_py/)
 
 **Careful, reproducible mail merge for Python.** Write one template, point it at
-a CSV or JSON file, and send each person a personalized message. The tool
+a CSV, Excel or JSON file, and send each person a personalized message. The tool
 validates everything before anything is sent, refuses to repeat a send unless
 you resume it, and supports randomized message experiments.
 
@@ -14,17 +14,18 @@ you resume it, and supports randomized message experiments.
 
 - **Dry run by default.** Preview messages, or save them as `.eml` files, before sending.
 - **Preflight validation** of every row, placeholder and attachment, with "did you mean" hints. Nothing is sent if anything is wrong.
-- **Crash-safe resume.** An address-keyed send log lets `--resume` skip everyone already sent to, and a repeated send without `--resume` is refused.
+- **Resume without duplicates.** Each message is recorded in a send log before it goes out, so after a crash, a kill or a power loss `--resume` skips everyone who may already have it, and a repeated send without `--resume` is refused.
 - **Randomized experiments.** Reproducible, stratified assignment of message variants, with an exported assignment table.
 - **Reminder waves** that skip people who already responded.
 - **Safe by default.** HTML-escaped values, header-injection blocking, verified TLS, and no passwords on the command line.
 - **Deliverability built in.** Plain-text alternatives, `List-Unsubscribe` and RFC 8058 one-click headers, and rate limiting.
-- Gmail, Outlook and Microsoft 365, or any SMTP server. **No dependencies** beyond the standard library (Python 3.10+).
+- **Test sends, bounce lists, reports and erasure** from the command line.
+- Gmail, Microsoft 365 (OAuth2), sending services, or any SMTP server. **No dependencies** beyond the standard library (Python 3.10+).
 
 ## Install
 
 ```bash
-pip install git+https://github.com/elkronos/mail_py
+pip install https://github.com/elkronos/mail_py/archive/refs/heads/main.zip
 ```
 
 ## Quick start
@@ -57,7 +58,6 @@ email-merge -t invite.txt -d people.csv --from "Events <events@example.org>"
 Send, with a log so an interrupted run can be resumed:
 
 ```bash
-export EMAIL_MERGE_PASSWORD='your-gmail-app-password'
 email-merge -t invite.txt -d people.csv --from you@gmail.com --service gmail --send --log invite.jsonl
 ```
 
@@ -85,22 +85,34 @@ email-merge -t generic.txt -t personalized.txt -d panel.csv --from lab@example.o
 
 ## Examples
 
-[`examples/`](examples) has three runnable, offline projects: a quick start,
-an HTML newsletter with unsubscribe headers, and a complete survey experiment
-(randomize, remind, analyze).
+[`examples/`](https://github.com/elkronos/mail_py/tree/main/examples) has
+three runnable, offline projects: a quick start, an HTML newsletter with
+unsubscribe headers, and a complete survey experiment (randomize, remind,
+analyze).
 
 ## Development
 
 ```bash
 pip install -e ".[dev,docs]"
-pytest               # tests
+pytest               # tests, including a local SMTP server (aiosmtpd) and TLS (trustme)
 ruff check . && ruff format --check .
+mypy                 # strict type check of the package
+mkdocs build --strict
 mkdocs serve         # documentation at http://127.0.0.1:8000
 ```
+
+See [CONTRIBUTING.md](https://github.com/elkronos/mail_py/blob/main/CONTRIBUTING.md) for the
+other checks CI runs, the test harnesses and how releases are made.
 
 The [code review](https://elkronos.github.io/mail_py/review/) documents the
 problems found in v0.1 and how v0.2 fixes them.
 
+## Security
+
+Report vulnerabilities privately, as the
+[security policy](https://github.com/elkronos/mail_py/security/policy) describes,
+not in a public issue.
+
 ## License
 
-MIT. See [LICENSE](LICENSE).
+MIT. See [LICENSE](https://github.com/elkronos/mail_py/blob/main/LICENSE).

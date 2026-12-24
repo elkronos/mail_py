@@ -1,8 +1,9 @@
 """Wave 1: randomized, stratified invitation experiment.
 
 Half of each department x prior-participation stratum gets a generic
-invitation, half a personalized one. The seed and the assignment table are
-saved so the analysis can be reproduced exactly.
+invitation, half a personalized one. The seed, the assignment table and its
+design record (assignments.csv.json) are saved so the analysis can be
+reproduced exactly. Running this again reuses the table, so nobody changes arm.
 
 Run from the repository root:  python examples/03_survey_experiment/wave1.py
 """
@@ -25,11 +26,7 @@ report = mail_merge(
     # For a real send add: transport=..., dry_run=False, log_path=here / "wave1.jsonl"
 )
 
-counts = {}
-for a in report.assignments:
-    key = (a.stratum, a.variant)
-    counts[key] = counts.get(key, 0) + 1
 print(report.summary())
-for (stratum, variant), n in sorted(counts.items()):
-    print(f"{' / '.join(stratum):<22} {variant:<13} {n}")
-print("Assignment table written to", here / "assignments.csv")
+for stratum, arm, n in report.balance():
+    print(f"{' / '.join(stratum):<22} {arm:<13} {n}")
+print("Assignment table:", here / "assignments.csv", "(kept on later runs; its design record is next to it)")

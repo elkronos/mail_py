@@ -16,15 +16,39 @@ classifiers = [
     "Development Status :: 4 - Beta",
     "Intended Audience :: Science/Research",
     "Intended Audience :: Developers",
+    "Environment :: Console",
+    "Operating System :: OS Independent",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Programming Language :: Python :: 3.15",
     "Topic :: Communications :: Email",
     "Typing :: Typed",
 ]
 
 [project.optional-dependencies]
-dev = ["pytest>=7", "pytest-cov", "ruff"]
-docs = ["mkdocs>=1.6,<2", "mkdocs-material>=9,<10", "mkdocstrings[python]>=0.24"]
+dkim = ["dkimpy>=1.1"]
+markdown = ["markdown>=3.5"]
+xlsx = ["openpyxl>=3.1"]
+dev = [
+    "pytest>=7",
+    "pytest-cov",
+    "ruff==0.17.5",
+    "mypy==2.4.1",
+    "aiosmtpd>=1.4",
+    "hypothesis>=6",
+    "trustme>=1.0",
+    "dkimpy>=1.1",
+    "markdown>=3.5",
+    "openpyxl>=3.1",
+    "pandas>=2; python_version == '3.13'",
+    "polars>=1; python_version == '3.13'",
+]
+docs = ["mkdocs>=1.6,<2", "mkdocs-material>=9,<10", "mkdocstrings[python]>=0.24,<2"]
 
 [project.scripts]
 email-merge = "email_merge_tool.cli:main"
@@ -33,6 +57,8 @@ email-merge = "email_merge_tool.cli:main"
 Documentation = "https://elkronos.github.io/mail_py/"
 Source = "https://github.com/elkronos/mail_py"
 Issues = "https://github.com/elkronos/mail_py/issues"
+Changelog = "https://elkronos.github.io/mail_py/changelog/"
+Security = "https://github.com/elkronos/mail_py/security/policy"
 
 [tool.hatch.version]
 path = "src/email_merge_tool/__init__.py"
@@ -41,18 +67,22 @@ path = "src/email_merge_tool/__init__.py"
 packages = ["src/email_merge_tool"]
 
 [tool.hatch.build.targets.sdist]
-include = ["src", "tests", "docs", "examples", "README.md", "LICENSE", "CHANGELOG.md"]
+include = ["src", "tests", "docs", "examples", "README.md", "LICENSE", "CHANGELOG.md", "CONTRIBUTING.md", "SECURITY.md", "mkdocs.yml"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-ra"
+filterwarnings = [
+    "error",
+    "ignore::DeprecationWarning",  # in other packages, which new Python versions break first
+    "error::DeprecationWarning:email_merge_tool",
+]
 
 [tool.ruff]
 line-length = 120
 target-version = "py310"
 src = ["src"]
-# v0.1 files kept until they are deleted; see docs/review.md "Open items".
-extend-exclude = ["main", "setup.py", "tests/test_merge.py"]
+force-exclude = true  # apply the excludes to files named on the command line too
 
 [tool.ruff.lint]
 select = ["E", "F", "W", "I", "B", "UP", "S"]
@@ -60,3 +90,19 @@ ignore = ["S101"]  # assert is fine
 
 [tool.ruff.lint.per-file-ignores]
 "tests/*" = ["S"]
+
+[tool.ruff.format]
+exclude = ["*.md"]  # ruff would rewrite the docs' --8<-- snippet markers
+
+[tool.mypy]
+python_version = "3.10"
+strict = true
+files = ["src", ".github/scripts"]
+
+[tool.coverage.run]
+branch = true
+
+[tool.coverage.report]
+fail_under = 90
+show_missing = true
+skip_covered = true

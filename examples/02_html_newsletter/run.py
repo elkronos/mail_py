@@ -27,5 +27,6 @@ print(report.summary())
 print("Content-Type:        ", message.get_content_type())
 print("List-Unsubscribe:    ", message["List-Unsubscribe"])
 print("List-Unsubscribe-Post:", message["List-Unsubscribe-Post"])
-html = message.get_body(("html",)).get_content()
+html_part = message.get_body(("html",))
+html = html_part.get_content() if html_part else ""
 print("Escaped name in HTML:", "Bo &lt;Admin&gt;" in html)

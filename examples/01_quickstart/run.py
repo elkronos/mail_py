@@ -20,7 +20,8 @@ print(report.summary())
 first = report.messages[0]
 print("To:     ", first["To"])
 print("Subject:", first["Subject"])
-print(first.get_body(("plain",)).get_content())
+text = first.get_body(("plain",))
+print(text.get_content() if text else "(no text part)")
 
 # To actually send, pass a transport and dry_run=False, e.g.:
 #   from email_merge_tool import SMTPConfig, SMTPTransport

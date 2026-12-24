@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Report a security vulnerability
+    url: https://github.com/elkronos/mail_py/security/advisories/new
+    about: Report it privately; see SECURITY.md.
+  - name: Documentation
+    url: https://elkronos.github.io/mail_py/
+    about: Guides, the command-line reference and the Python API.

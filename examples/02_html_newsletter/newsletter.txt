@@ -5,4 +5,6 @@ Hi {first_name},
 This month: new study results, and our summer schedule.
 Read online: https://example.org/news/{month}
 
-To stop receiving these emails: https://example.org/unsubscribe?id={id}
+You subscribed to this newsletter at example.org.
+{org}, 1 Example Street, Example City
+Unsubscribe: https://example.org/unsubscribe?id={id}
