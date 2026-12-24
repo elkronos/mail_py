@@ -208,6 +208,13 @@ def attachment_type(name: str) -> str:
     return _ATTACHMENT_TYPES.get(Path(name).suffix.lower(), "application/octet-stream")
 
 
+def _copied_part(part: Message) -> Message:
+    """A part with its own headers that shares the encoded content, a string that is never changed in place."""
+    copied = copy.copy(part)
+    del copied["X-Unused"]  # deleting any name gives the copy its own header list
+    return copied
+
+
 def _attach(msg: EmailMessage, data: bytes, name: str) -> None:
     """Attach ``data`` as ``name``, with plain parameters when the name allows.
 
@@ -491,6 +498,26 @@ def build_message(
             cannot be built.
         OSError: an attachment cannot be read.
     """
+    return _build_message(
+        rendered,
+        sender=sender,
+        list_unsubscribe=list_unsubscribe,
+        one_click_unsubscribe=one_click_unsubscribe,
+        attachments=attachments,
+        parts={},
+    )
+
+
+def _build_message(
+    rendered: RenderedMessage,
+    *,
+    sender: str,
+    list_unsubscribe: str | None,
+    one_click_unsubscribe: bool,
+    attachments: Sequence[str | Path],
+    parts: dict[Path, Message],
+) -> EmailMessage:
+    """:func:`build_message` with ``parts``, the attachments built so far, so messages share their encoded files."""
     msg = EmailMessage(policy=POLICY)
     from_value = rendered.headers.get("From") or sender
     mailbox, reason = _parse_mailbox(from_value)
@@ -536,7 +563,15 @@ def build_message(
             *_, html_part = msg.iter_parts()
             _embed(html_part, path, cid)
     for item in attachments:
-        _attach(msg, Path(item).read_bytes(), attachment_name(item))
+        part = parts.get(Path(item))
+        if part is None:
+            _attach(msg, Path(item).read_bytes(), attachment_name(item))
+            *_, part = msg.iter_parts()
+            parts[Path(item)] = _copied_part(part)
+        else:
+            if msg.get_content_type() != "multipart/mixed":
+                msg.make_mixed()
+            msg.attach(_copied_part(part))  # type: ignore[arg-type]
     return msg
 
 

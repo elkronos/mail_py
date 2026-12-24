@@ -29,8 +29,9 @@ from .data import (  # noqa: E402
 )
 from .errors import EmailMergeError  # noqa: E402
 from .experiment import Assignment, assign_variants, design_path, read_assignments, write_assignments  # noqa: E402
-from .merge import MergeReport, Result, Status, mail_merge, send_test  # noqa: E402
+from .merge import MergeReport, Preflight, Result, Status, mail_merge, preflight, send_test  # noqa: E402
 from .message import build_message, wire_bytes  # noqa: E402
+from .privacy import erase_person, pseudonym, pseudonymize_file  # noqa: E402
 from .sendlog import bounced_addresses, log_table, read_log, sent_addresses  # noqa: E402
 from .templates import (  # noqa: E402
     RenderedMessage,
@@ -66,6 +67,11 @@ __all__ = [
     "Result",
     "Status",
     "send_test",
+    "preflight",
+    "Preflight",
+    "pseudonym",
+    "pseudonymize_file",
+    "erase_person",
     "Template",
     "RenderedMessage",
     "TemplateError",

@@ -5,6 +5,7 @@ from __future__ import annotations
 import dataclasses
 import difflib
 import hashlib
+import html
 import inspect
 import json
 import logging
@@ -12,12 +13,11 @@ import operator
 import os
 import re
 import secrets
-import time
 from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from email.errors import MessageError
-from email.message import EmailMessage
+from email.message import EmailMessage, Message
 from email.utils import getaddresses
 from pathlib import Path
 from typing import Any, Literal, NamedTuple
@@ -42,7 +42,7 @@ from .data import (
     normalize_address,
 )
 from .experiment import HOLDOUT, Assignment, _check_options, _plan_arms, _record_status, _save
-from .message import _test_copy, _unsubscribe_uris, attachment_name, build_message, stamp_date, wire_bytes
+from .message import _build_message, _test_copy, _unsubscribe_uris, attachment_name, stamp_date, wire_bytes
 from .sendlog import LOG_STATUSES, SendLog, _LogState, _scan
 from .templates import (
     ADDRESS_HEADERS,
@@ -66,18 +66,21 @@ from .transport import (
     FatalSendError,
     PermanentSendError,
     RunStoppedError,
+    StopSignal,
     Transport,
     TransportError,
     UncertainSendError,
+    _asked_to_stop,
     _bounced,
     _describe_refused,
     _enhanced_status,
     _envelope,
+    _pause,
     _recipient_problem,
     _text,
 )
 
-__all__ = ["mail_merge", "MergeReport", "Result", "Status", "send_test"]
+__all__ = ["mail_merge", "MergeReport", "Result", "Status", "Preflight", "preflight", "send_test"]
 
 logger = logging.getLogger(__name__)
 
@@ -90,6 +93,9 @@ LARGE_MESSAGE = 10_000_000
 #: shows about the first 102 KB of the HTML and hides the rest.
 LARGE_HTML = 90_000
 
+
+#: Rows of a report shown in a notebook.
+_HTML_ROWS = 20
 
 #: The outcomes a :class:`Result` can have.
 Status = Literal["sent", "dry_run", "failed", "bounced", "uncertain", "skipped"]
@@ -164,6 +170,23 @@ class MergeReport:
             write_private(Path(path), (text + "\n").encode("utf-8"))
         return text
 
+    def _repr_html_(self) -> str:
+        """Totals, warnings and the first rows, for a notebook."""
+        shown = self.results[:_HTML_ROWS]
+        columns = [n for n in ("to", "status", "variant", "detail") if n != "variant" or any(r.variant for r in shown)]
+        head = "".join(f"<th>{name}</th>" for name in columns)
+        rows = "".join(
+            "<tr>" + "".join(f"<td>{html.escape(str(getattr(r, n) or ''))}</td>" for n in columns) + "</tr>"
+            for r in shown
+        )
+        more = f"<p>{len(self.results) - len(shown)} more in .results</p>" if len(self.results) > len(shown) else ""
+        notes = "".join(f"<li>{html.escape(str(issue))}</li>" for issue in self.issues)
+        return (
+            f"<p>{html.escape(self.summary())}</p>"
+            + (f"<ul>{notes}</ul>" if notes else "")
+            + f"<table><thead><tr>{head}</tr></thead><tbody>{rows}</tbody></table>{more}"
+        )
+
     def count(self, status: str) -> int:
         return sum(r.status == status for r in self.results)
 
@@ -214,6 +237,64 @@ class MergeReport:
         statuses = ("sent", "dry_run", "failed", "bounced", "uncertain", "skipped")
         parts = [f"{s}: {self.count(s)}" for s in statuses if self.count(s)]
         return ", ".join(parts) or "nothing to do"
+
+
+@dataclass
+class Preflight:
+    """What :func:`preflight` found.
+
+    Attributes:
+        issues: Every error, then every warning.
+        report: The dry run's report with the messages, or None when there
+            are errors.
+    """
+
+    issues: list[Issue]
+    report: MergeReport | None = None
+
+    @property
+    def ok(self) -> bool:
+        """Whether a real run would start."""
+        return self.report is not None
+
+    @property
+    def errors(self) -> list[Issue]:
+        return [i for i in self.issues if i.severity == "error"]
+
+    @property
+    def warnings(self) -> list[Issue]:
+        return [i for i in self.issues if i.severity == "warning"]
+
+
+def preflight(templates: TemplateLike | Sequence[TemplateLike], recipients: Any, **options: Any) -> Preflight:
+    """Check a mailing without sending it, and return the problems instead of raising them.
+
+    It is a dry run of :func:`mail_merge` with the same arguments, for a form
+    or a scheduled check that shows problems to a person::
+
+        check = preflight("invite.txt", "people.csv", sender=me)
+        if not check.ok:
+            for issue in check.errors:
+                print(issue)
+
+    Like a dry run, it writes ``assignments_path`` when that is given.
+    Settings that contradict each other still raise :class:`ValueError`.
+
+    Args:
+        templates: As for :func:`mail_merge`.
+        recipients: As for :func:`mail_merge`.
+        options: Its other arguments, except ``dry_run`` and ``transport``.
+    """
+    refused = options.keys() & {"dry_run", "transport"}
+    if refused:
+        raise TypeError(f"preflight() takes no {' or '.join(sorted(refused))}: it never sends")
+    try:
+        report = mail_merge(templates, recipients, **options)
+    except DataError as exc:
+        return Preflight([*(exc.issues or [Issue(None, "error", str(exc))]), *exc.warnings])
+    except TemplateError as exc:
+        return Preflight([Issue(None, "error", str(exc), where="template")])
+    return Preflight(list(report.issues), report)
 
 
 def send_test(report: MergeReport, transport: Transport, recipients: str | Sequence[str]) -> list[Result]:
@@ -338,7 +419,7 @@ def mail_merge(
     output_dir: str | Path | None = None,
     progress: Callable[[Result], None] | None = None,
     max_consecutive_failures: int = 5,
-    should_stop: Callable[[], bool] | None = None,
+    should_stop: StopSignal | None = None,
 ) -> MergeReport:
     """Validate recipients against the template(s) and send one message each.
 
@@ -516,11 +597,12 @@ def mail_merge(
             again. Many
             failures in a row usually mean a problem with the account or
             the server, which every remaining message would meet too.
-        should_stop: Called before each row and after each wait between
-            messages; when it returns true, the run stops there with
-            :class:`RunStoppedError`. The message being sent always
-            finishes and is logged first. The command line passes a
-            function that a first Ctrl-C (or SIGTERM, SIGHUP) sets.
+        should_stop: A ``threading.Event``, or a function that returns true,
+            to stop the run between two messages with
+            :class:`RunStoppedError`. The message being sent finishes and is
+            logged first, and a wait between messages or retries ends early.
+            Set the event from another thread, such as a web request or a
+            notebook button.
 
     Returns:
         A :class:`MergeReport`.
@@ -595,6 +677,8 @@ def mail_merge(
         raise ValueError("daily_limit must be >= 0")
     if daily_limit is not None and log_path is None:
         raise ValueError("daily_limit needs log_path: the log is where the last 24 hours are counted")
+    if not 0 <= min_interval < float("inf"):
+        raise ValueError(f"min_interval must be a number of seconds, 0 or more, not {min_interval!r}")
     if max_consecutive_failures < 0:
         raise ValueError("max_consecutive_failures must be >= 0 (0 turns the check off)")
     if max_message_size is not None and max_message_size < 0:
@@ -756,7 +840,7 @@ def mail_merge(
     report = MergeReport(issues=[i for i in issues if i.severity == "warning"])
     errors = [i for i in issues if i.severity == "error"]
     if errors:
-        raise DataError(_describe(errors), errors)
+        raise DataError(_describe(errors), errors, report.issues)
     for issue in report.issues:  # so a caller of the API sees them before anything is sent
         logger.warning("%s", issue)
 
@@ -785,7 +869,8 @@ def mail_merge(
     arms.issues = [_with_line(i, loaded.lines) for i in arms.issues]
     errors = [i for i in arms.issues if i.severity == "error"]
     if errors:
-        raise DataError(_describe(errors), errors)
+        others = [i for i in arms.issues if i.severity != "error"]
+        raise DataError(_describe(errors), errors, report.issues + others)
     for issue in arms.issues:
         logger.warning("%s", issue)
     report.issues += arms.issues
@@ -794,6 +879,7 @@ def mail_merge(
     ids = {kept[index] + 1: pid for index, pid in enumerate(arms.ids)}  # data row -> id_field value
 
     writes_eml = dry_run and (previewer or output_dir is not None)
+    parts: dict[Path, Message] = {}  # attachments by path: encoded once, and shared by the messages
     copied: set[str] = set()  # excluded addresses found in a Cc or Bcc and left out
     large: list[tuple[int, int]] = []  # (row, size) of messages over LARGE_MESSAGE
     large_html: list[tuple[int, int]] = []  # (row, size) of HTML parts over LARGE_HTML
@@ -852,12 +938,13 @@ def mail_merge(
             )
             if clash:
                 row_warnings.append(Issue(row, "warning", _clash_note(clash)))
-            message = build_message(
+            message = _build_message(
                 rendered,
                 sender=sender or "",
                 list_unsubscribe=unsub,
                 one_click_unsubscribe=one_click_unsubscribe,
                 attachments=files,
+                parts=parts,
             )
             if skip:  # what the transport will send to, after the excluded Cc and Bcc were left out
                 reached = [a for a in _envelope(message)[1] if normalize_address(a) in skip]
@@ -889,7 +976,8 @@ def mail_merge(
         )
     if errors:
         errors = [_with_line(i, loaded.lines) for i in errors]
-        raise DataError(_describe(errors), errors)
+        others = [_with_line(i, loaded.lines) for i in row_warnings]
+        raise DataError(_describe(errors), errors, report.issues + others)
     row_warnings = [_with_line(i, loaded.lines) for i in row_warnings]
     if large:
         row, size = max(large, key=lambda item: item[1])
@@ -1055,6 +1143,9 @@ def mail_merge(
     takes_envelope = envelope_from is not None and _takes_envelope_from(active)
     finished = False
     stopped: str | None = None  # what ended the run early, for its run_end record
+    listens = should_stop is not None and hasattr(active, "should_stop")
+    if listens:
+        active.should_stop = should_stop  # type: ignore[attr-defined]
     try:
         _open(active)
         _check_size_limit(active, [(p.row, p.size) for p in now])
@@ -1080,7 +1171,7 @@ def mail_merge(
                 result = Result(to, "skipped", variant_label, detail=planned_row.reason, id=pid)
             else:
                 if attempted and min_interval and not dry_run:
-                    time.sleep(min_interval)
+                    _pause(min_interval, should_stop)
                     _check_stop(should_stop, report, planned)
                 attempted += 1
                 message = _message_of(planned_row)
@@ -1152,6 +1243,8 @@ def mail_merge(
         stopped = "interrupted"
         raise
     finally:
+        if listens:
+            active.should_stop = None  # type: ignore[attr-defined]
         try:
             _close(active, report, finished)
         finally:
@@ -1163,9 +1256,9 @@ def mail_merge(
     return report
 
 
-def _check_stop(should_stop: Callable[[], bool] | None, report: MergeReport, planned: Sequence[_Planned]) -> None:
+def _check_stop(should_stop: StopSignal | None, report: MergeReport, planned: Sequence[_Planned]) -> None:
     """Raise RunStoppedError when ``should_stop`` asks the run to stop."""
-    if should_stop is not None and should_stop():
+    if _asked_to_stop(should_stop):
         raise RunStoppedError(f"stopped on request after {len(report.results)} of {len(planned)} recipient(s)")
 
 

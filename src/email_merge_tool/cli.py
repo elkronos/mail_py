@@ -7,6 +7,7 @@ import getpass
 import logging
 import math
 import os
+import secrets
 import shlex
 import signal
 import subprocess
@@ -31,6 +32,7 @@ from .data import DataError, _load_records, _parse_mailbox, _parse_where, is_val
 from .errors import EmailMergeError
 from .experiment import HOLDOUT
 from .merge import MergeReport, Result, mail_merge, send_test
+from .privacy import erase_person, pseudonymize_file
 from .sendlog import LOG_STATUSES, REPORT_COLUMNS, _scan, log_table, sent_addresses
 from .templates import Template, TemplateError, load_template, placeholders
 from .transport import (
@@ -60,9 +62,11 @@ records sent messages is refused, so repeating a command with the same log
 cannot email everyone a second time.
 
 other commands (each has its own --help):
-  email-merge bounces    list the addresses that bounced, from mail files
-  email-merge report     show who was sent what, from a send log
-  email-merge init       write a sample template, recipients and settings
+  email-merge bounces      list the addresses that bounced, from mail files
+  email-merge report       show who was sent what, from a send log
+  email-merge init         write a sample template, recipients and settings
+  email-merge pseudonymize copy a log or table with pseudonyms for addresses
+  email-merge erase        remove one person from logs and tables
 
 examples:
   email-merge -t invite.txt -d people.csv --from "Lab <lab@example.org>"
@@ -529,7 +533,66 @@ def _init_main(argv: Sequence[str]) -> int:
     return 0
 
 
-_COMMANDS = {"bounces": _bounces_main, "report": _report_main, "init": _init_main}
+def _pseudonymize_main(argv: Sequence[str]) -> int:
+    """``email-merge pseudonymize``: a copy of a log or table without addresses."""
+    p = argparse.ArgumentParser(
+        prog="email-merge pseudonymize",
+        description="Copy a send log or assignment table with a keyed pseudonym in place of every address.",
+    )
+    p.add_argument("file", metavar="FILE", help="send log (.jsonl) or assignment table (.csv)")
+    p.add_argument("-o", "--output", metavar="FILE", required=True, help="the copy; it must not exist yet")
+    p.add_argument(
+        "--key-file",
+        metavar="KEY",
+        required=True,
+        help="file with the secret key; created with a random key if missing",
+    )
+    args = p.parse_args(argv)
+    try:
+        path = Path(args.key_file)
+        if not path.exists():
+            write_private(path, secrets.token_hex(32).encode("ascii") + b"\n")
+            say(f"new key written to {path}; keep it apart from the copy", file=sys.stderr)
+        pseudonymize_file(args.file, args.output, path.read_bytes().strip())
+    except (DataError, ValueError, OSError) as exc:
+        say(f"error: {exc}", file=sys.stderr)
+        return 2
+    say(f"wrote {args.output}; check that its other columns identify nobody", file=sys.stderr)
+    return 0
+
+
+def _erase_main(argv: Sequence[str]) -> int:
+    """``email-merge erase``: remove a person from logs and tables."""
+    p = argparse.ArgumentParser(
+        prog="email-merge erase", description="Remove one person's records from send logs and assignment tables."
+    )
+    p.add_argument("who", metavar="PERSON", help="the address, or the participant id")
+    p.add_argument("files", nargs="+", metavar="FILE", help="send logs (.jsonl) and assignment tables (.csv)")
+    p.add_argument("-y", "--yes", action="store_true", help="do not ask for confirmation")
+    args = p.parse_args(argv)
+    try:
+        for name in args.files:
+            if not Path(name).is_file():
+                raise DataError(f"file not found: {name}")
+        question = f"Remove the records of {args.who} from {', '.join(args.files)} for good? Type 'yes' to continue: "
+        if not args.yes and not _confirmed(question):
+            say("Nothing was changed.")
+            return 1
+        for name in args.files:
+            say(f"{name}: {erase_person(name, args.who)} record(s) removed or changed")
+    except (DataError, ValueError, OSError) as exc:
+        say(f"error: {exc}", file=sys.stderr)
+        return 2
+    return 0
+
+
+_COMMANDS = {
+    "bounces": _bounces_main,
+    "report": _report_main,
+    "init": _init_main,
+    "pseudonymize": _pseudonymize_main,
+    "erase": _erase_main,
+}
 
 
 def _number(kind: type, low: float, high: float = math.inf, *, above: bool = False) -> Callable[[str], Any]:

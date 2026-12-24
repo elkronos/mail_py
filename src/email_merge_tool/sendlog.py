@@ -587,7 +587,7 @@ REPORT_COLUMNS = (
 def log_table(path: str | Path) -> list[dict[str, Any]]:
     """Each person in a send log with their latest status, in the order first mailed.
 
-    With several rows per address, each row has its own line. A message
+    With ``allow_duplicates``, each row of an address has its own line. A message
     whose outcome was never logged is ``uncertain``, as for resume. A person
     who was sent the message stays ``sent`` (or ``uncertain``) when a later
     attempt failed.
@@ -599,11 +599,15 @@ def log_table(path: str | Path) -> list[dict[str, Any]]:
         raise DataError(f"send log not found: {path}")
     table: dict[tuple[str, str], dict[str, Any]] = {}
     waiting: dict[str, tuple[tuple[str, str], dict[str, Any]]] = {}
+    by_row = False  # only a run that allows an address on several rows needs them apart
     for record in read_log(path, all_records=True):
         kind = record.get("type", "message")
+        if kind == "run":
+            options = record.get("options")
+            by_row = isinstance(options, dict) and bool(options.get("allow_duplicates"))
         if kind not in ("message", "sending") or not record.get("to"):
             continue
-        key = (normalize_address(str(record["to"])), str(record.get("row_key") or ""))
+        key = (normalize_address(str(record["to"])), str(record.get("row_key") or "") if by_row else "")
         if kind == "sending":
             waiting[str(record.get("message_id"))] = key, record
             continue

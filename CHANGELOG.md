@@ -3,6 +3,10 @@
 ## Unreleased
 
 ### Added
+- `preflight()` checks a mailing and returns every error and warning instead of raising.
+- `should_stop` accepts a `threading.Event`, and waits between messages and retries end when the run is asked to stop.
+- `email-merge pseudonymize` and `pseudonymize_file()` copy a log or table with keyed pseudonyms for addresses, and `email-merge erase` and `erase_person()` remove one person. A new [privacy page](https://elkronos.github.io/mail_py/guide/privacy/) says what each output holds.
+- Reports show as tables in notebooks.
 - `--test-to ADDRESS` and `send_test()`: send the first message of each template to yourself, without its `Cc`, `Bcc` and unsubscribe headers.
 - `--check` tests the server settings and login without sending.
 - A settings file (`--config`, or one in your configuration folder) for the server, login and rate, and `email-merge init DIR` for starter files.
@@ -126,6 +130,9 @@
 - The survey example's `analyze.py` reads the table with `read_assignments` and the arms and strata from its design record, matches responders with the tool's address parser (a line such as `Bo Chen <bo1@example.edu>` used to be missed), prints the rates per stratum, adds a stratum-weighted difference next to the pooled one, leaves out people recorded as `excluded`, lists responders who are not in the table, and exits with 1 and "run wave1.py first" when there is no table. It used to have the arm names written into it. `wave1.py` prints `report.balance()`, and the example's table and design record are in the repository.
 
 ### Changed
+- A file attached to every message is read and encoded once, and its content is held in memory once.
+- No wait between retries is longer than 5 minutes.
+- A `DataError` from validation carries the warnings too (`exc.warnings`), and `min_interval` is range-checked.
 - The preview shows the first message of each template, not only the first message.
 - The SMTP login defaults to the address in the template's `From` when `--from` is not given, and a missing password or terminal is reported before the preview.
 - `--security none` never logs in, `--port 465` implies `--security ssl`, and `--port` and `--security` replace those of `--service`.

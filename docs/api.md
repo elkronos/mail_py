@@ -10,11 +10,19 @@ Everything below can be imported from `email_merge_tool`.
 
 ::: email_merge_tool.Result
 
+`Status` is the type of `Result.status`: one of the strings listed above.
+
 ::: email_merge_tool.send_test
+
+::: email_merge_tool.preflight
+
+::: email_merge_tool.Preflight
 
 ## Templates
 
 ::: email_merge_tool.Template
+
+::: email_merge_tool.RenderedMessage
 
 ::: email_merge_tool.load_template
 
@@ -60,6 +68,9 @@ Everything below can be imported from `email_merge_tool`.
 
 ::: email_merge_tool.SMTPConfig
 
+`PRESETS` maps each service name to its host, port and security, and
+`SERVICE_LOGINS` says what user name a sending service expects.
+
 ::: email_merge_tool.Secret
 
 ::: email_merge_tool.DKIMConfig
@@ -103,3 +114,11 @@ Everything below can be imported from `email_merge_tool`.
 ::: email_merge_tool.read_bounces
 
 ::: email_merge_tool.Bounce
+
+## Privacy
+
+::: email_merge_tool.pseudonym
+
+::: email_merge_tool.pseudonymize_file
+
+::: email_merge_tool.erase_person

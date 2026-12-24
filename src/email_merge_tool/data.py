@@ -21,7 +21,7 @@ from email.errors import NonASCIILocalPartDefect, ObsoleteHeaderDefect
 from email.headerregistry import Address
 from email.utils import getaddresses
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from .errors import EmailMergeError
 
@@ -61,11 +61,15 @@ _ADDRESS_LIST_SUFFIXES = {".txt", ".csv", ".tsv", ".json", ".jsonl", ".xlsx", ".
 
 
 class DataError(EmailMergeError, ValueError):
-    """Raised when recipient data cannot be loaded or fails validation."""
+    """Raised when recipient data cannot be loaded or fails validation.
 
-    def __init__(self, message: str, issues: Sequence[Issue] = ()) -> None:
+    ``issues`` holds the errors, and ``warnings`` what else validation found.
+    """
+
+    def __init__(self, message: str, issues: Sequence[Issue] = (), warnings: Sequence[Issue] = ()) -> None:
         super().__init__(message)
         self.issues = list(issues)
+        self.warnings = list(warnings)
 
 
 @dataclass(frozen=True)
@@ -83,7 +87,7 @@ class Issue:
     """
 
     row: int | None
-    severity: str
+    severity: Literal["error", "warning"]
     message: str
     where: str | None = None
     line: int | None = field(default=None, compare=False)

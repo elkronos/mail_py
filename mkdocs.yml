@@ -35,6 +35,7 @@ nav:
       - Sending safely: guide/sending.md
       - Resume, limits and reminders: guide/resume.md
       - Deliverability: guide/deliverability.md
+      - Privacy: guide/privacy.md
       - Experiments (methodology): guide/experiments.md
   - Reference:
       - Command line: cli.md

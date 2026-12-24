@@ -10,6 +10,7 @@ import os
 import re
 import smtplib
 import ssl
+import threading
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
@@ -461,6 +462,34 @@ def _temporary_open_failure(error: BaseException | None) -> bool:
     return isinstance(error, OSError)  # refused, timed out, reset, or closed by the server
 
 
+#: The longest wait between two tries, in seconds.
+_LONGEST_BACKOFF = 300.0
+
+#: What asks a run to stop: a function that returns true, or an event that is set.
+StopSignal = Callable[[], bool] | threading.Event
+
+
+def _asked_to_stop(stop: StopSignal | None) -> bool:
+    if stop is None:
+        return False
+    return stop.is_set() if isinstance(stop, threading.Event) else bool(stop())
+
+
+def _pause(seconds: float, stop: StopSignal | None) -> bool:
+    """Wait, or return early when ``stop`` asks for it; returns whether it did."""
+    if stop is None:
+        time.sleep(seconds)
+        return False
+    if isinstance(stop, threading.Event):
+        return stop.wait(seconds)
+    while not _asked_to_stop(stop):
+        if seconds <= 0:
+            return False
+        time.sleep(min(seconds, 0.25))
+        seconds -= 0.25
+    return True
+
+
 _ENHANCED_STATUS = re.compile(r"\s*([245])\.(\d{1,3})\.(\d{1,3})(?!\d)")
 _LIMIT_WORDS = re.compile(r"quota|\brate\b|ratelimit|\blimit|exceed|too many", re.IGNORECASE)
 # "timeout exceeded" (Postfix, for an idle connection) is not a sending limit.
@@ -766,6 +795,8 @@ class SMTPTransport:
         self.config = config
         self.max_retries = max_retries
         self.backoff = backoff
+        #: ``mail_merge`` puts its ``should_stop`` here, so a wait between retries ends too.
+        self.should_stop: StopSignal | None = None
         self.data_timeout = data_timeout
         self.dkim = dkim
         self.debug = debug
@@ -1008,9 +1039,12 @@ class SMTPTransport:
                     reason = f"gave up after {self.max_retries} retries: {_reason(error)}"
                     code, text = _reply(error, main)
                     raise _noted(PermanentSendError(reason, smtp_code=code, smtp_error=text), delivered) from error
-                delay = self.backoff**attempt
+                delay = min(self.backoff**attempt, _LONGEST_BACKOFF)
                 logger.warning("temporary failure (%s); retrying in %.0fs", _reason(error), delay)
-                time.sleep(delay)
+                if _pause(delay, self.should_stop):
+                    code, text = _reply(error, main)
+                    reason = f"stopped on request before another try: {_reason(error)}"
+                    raise _noted(PermanentSendError(reason, smtp_code=code, smtp_error=text), delivered) from error
         except BaseException:
             if in_flight and phase is not None and (phase.sent or not phase.hooked):
                 transmitted = True  # the end of the message was written, or nothing says it was not

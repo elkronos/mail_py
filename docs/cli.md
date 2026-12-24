@@ -168,6 +168,25 @@ Someone who was sent the message stays `sent` when a later attempt failed.
 `email-merge init DIR` writes a sample template, recipient file and settings
 file to a folder. It never replaces a file.
 
+## Command: pseudonymize
+
+`email-merge pseudonymize FILE -o COPY --key-file KEY` copies a send log or
+assignment table with a pseudonym in place of every address, for sharing or
+archiving. Use one key for files that should still be joined. See
+[Privacy](guide/privacy.md#sharing-files).
+
+| Argument | Meaning |
+| --- | --- |
+| `FILE` | Send log (`.jsonl`) or assignment table (`.csv`). |
+| `-o, --output FILE` | The copy. It must not exist yet. |
+| `--key-file KEY` | File with the secret key, created with a random key if it is missing. |
+
+## Command: erase
+
+`email-merge erase PERSON FILE ...` removes one person's records from send
+logs and assignment tables, by address or participant id. It asks first;
+`-y, --yes` skips the question. See [Privacy](guide/privacy.md#erasing-a-person).
+
 ## Command: bounces
 
 ```bash
