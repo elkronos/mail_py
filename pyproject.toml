@@ -37,8 +37,8 @@ xlsx = ["openpyxl>=3.1"]
 dev = [
     "pytest>=7",
     "pytest-cov",
-    "ruff==0.17.5",
-    "mypy==2.4.1",
+    "ruff==0.17.7",
+    "mypy==2.5.0",
     "aiosmtpd>=1.4",
     "hypothesis>=6",
     "trustme>=1.0",
