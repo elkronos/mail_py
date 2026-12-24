@@ -370,7 +370,27 @@ def _extra_header(name: str, value: str) -> str | BaseHeader:
         raise ValueError(f"the {name} header contains a control character: {value!r}")
     if value.isascii():
         return _verbatim_header(name, re.split(r"(?<! ) ", value.strip()))
+    if name.lower().startswith("list-"):
+        return _list_header(name, value.strip())
     return _verbatim_header(name, _encoded_words(value.strip(), _LINE_LENGTH - len(name) - 2))
+
+
+def _list_header(name: str, value: str) -> BaseHeader:
+    """A non-ASCII ``List-`` header: its text as encoded words, and each ``<id>`` or ``<URI>`` as written.
+
+    Mail clients read the part in angle brackets (RFC 2369, RFC 2919), which
+    may not be inside an encoded word.
+    """
+    tokens: list[str] = []
+    for part in re.findall(r"<[^<>]*>,?|[^<>]+|[<>]", value):
+        if part.startswith("<") and len(part) > 1:
+            if not part.isascii():
+                raise ValueError(f"the {name} header needs ASCII between < and >, got {part!r}")
+            tokens.append(part)
+        elif part.strip():
+            room = _LINE_LENGTH - (len(name) + 2 if not tokens else 1)
+            tokens += [part.strip()] if part.isascii() else _encoded_words(part.strip(), room)
+    return _verbatim_header(name, tokens, decoded=value)
 
 
 def _unsubscribe_uris(value: str) -> list[str]:

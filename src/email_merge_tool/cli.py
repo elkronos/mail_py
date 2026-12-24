@@ -87,7 +87,8 @@ def build_parser() -> argparse.ArgumentParser:
         "--list-unsubscribe",
         metavar="VALUE",
         help="List-Unsubscribe header: https, http or mailto URIs in angle brackets, separated by commas, e.g. "
-        '"<https://example.org/u?id={id}>"; placeholder values are percent-encoded',
+        '"<https://example.org/u?id={id}>"; placeholder values are percent-encoded, except right after "<" '
+        "(a column holding the whole URL)",
     )
     g.add_argument("--one-click", action="store_true", help="add RFC 8058 one-click unsubscribe header")
     g.add_argument(

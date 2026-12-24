@@ -9,7 +9,7 @@ from email import policy
 import pytest
 
 from email_merge_tool import Template, TemplateError, html_to_text, load_template, mail_merge, parse_template
-from email_merge_tool.templates import fill, placeholders
+from email_merge_tool.templates import _fill_addresses, fill, placeholders
 
 
 def test_fill_and_escapes():
@@ -739,3 +739,39 @@ def test_literal_raw_and_url_placeholders():
     assert fill("{{x!raw}} {{x!url|y}} {x!raw}", {"x": "<b>"}, escape_html=True) == "{x!raw} {x!url|y} <b>"
     assert placeholders("{{x!raw}} {y!raw|z} {w!url}") == {"y", "w"}
     assert _html("<p>{{x!raw}}</p>") == "<p>{x!raw}</p><p>Some words of text here.</p>"
+
+
+@pytest.mark.parametrize(
+    "markup",
+    [
+        "<html lang=en><head><title>T</title><body><p>Hello there</p></body></html>",
+        "<head><title>T</title><p>Hello there</p>",
+    ],
+)
+def test_html_without_an_end_tag_for_head_shows_its_text(markup):
+    assert Template(subject="Hi", html=markup)
+    assert html_to_text(markup).strip() == "Hello there"
+
+
+def test_a_row_whose_html_is_blank_is_sent_as_text_only():
+    tpl = Template(subject="Hi", text="Dear Ann", html="<p>{note}</p>")
+    assert tpl.render({"email": "ann@example.org", "note": ""}).html is None
+    assert tpl.render({"email": "ann@example.org", "note": "x"}).html == "<p>x</p>"
+
+
+@pytest.mark.parametrize(
+    ("template", "values", "filled"),
+    [
+        ("{netid}@example.org", {"netid": "ann.lee"}, "ann.lee@example.org"),
+        ("{a}.{b}@example.org", {"a": "ann", "b": "lee"}, "ann.lee@example.org"),
+        ("{email} (Dean)", {"email": "lee@example.org"}, "lee@example.org (Dean)"),
+        ("{name} <{email}>", {"name": "Lee, Ann", "email": "a@example.org"}, '"Lee, Ann" <a@example.org>'),
+    ],
+)
+def test_placeholders_in_a_bare_address(template, values, filled):
+    assert _fill_addresses(template, values) == filled
+
+
+def test_a_bare_address_placeholder_cannot_add_a_recipient():
+    with pytest.raises(TemplateError, match="not one address"):
+        _fill_addresses("{netid}@example.org", {"netid": "x@evil.example, ann"})

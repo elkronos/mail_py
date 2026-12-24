@@ -29,6 +29,7 @@ from email_merge_tool.cli import main
 from email_merge_tool.message import (
     POLICY,
     _attach,
+    _extra_header,
     attachment_name,
     attachment_type,
     message_id,
@@ -703,3 +704,12 @@ def test_header_option_on_the_command_line(tmp_path, capsys):
     assert b"\r\nFeedback-ID: 7:lab\r\nX-Campaign: spring\r\n" in eml.read_bytes()
     assert main([*base, "--header", "X-Campaign spring"]) == 2
     assert "--header needs 'Name: value'" in capsys.readouterr().err
+
+
+def test_a_non_ascii_list_header_keeps_its_id_readable():
+    header = _extra_header("List-Id", "Büro für Studien <studies.example.org>")
+    folded = header.fold(policy=POLICY)
+    assert folded.rstrip().endswith("<studies.example.org>")
+    assert "=?utf-8?b?" in folded and str(header) == "Büro für Studien <studies.example.org>"
+    with pytest.raises(ValueError, match="needs ASCII between < and >"):
+        _extra_header("List-Id", "Studien <bürö.example.org>")

@@ -337,9 +337,13 @@ def _fill_address_entry(entry: str, values: Mapping[str, object]) -> str:
 
     Inside ``"..."`` a value has ``\\`` and ``"`` escaped, inside a ``(...)``
     comment ``\\``, ``(`` and ``)``, and inside ``<...>`` it is inserted as it
-    is. Elsewhere it is part of the display name, and is quoted when it holds
-    a character that has a meaning in an address, such as ``,`` or ``<``.
+    is. So it is in an address written without angle brackets, as in
+    ``{netid}@example.org`` or ``{email} (name)``. Elsewhere it is part of the
+    display name, and is quoted when it holds a character that has a meaning
+    in an address, such as ``,`` or ``<``.
     """
+    masked = _PLACEHOLDER.sub(lambda m: "x" * len(m.group()), entry)
+    bare = [m.span() for m in re.finditer(r'[^\s<>()",;]+', masked) if "@" in m.group()]
     parts: list[str] = []
     depth = position = 0
     quoted = angle = False
@@ -352,6 +356,8 @@ def _fill_address_entry(entry: str, values: Mapping[str, object]) -> str:
                     value = re.sub(r'(["\\])', r"\\\1", value)
                 elif depth:
                     value = re.sub(r"([()\\])", r"\\\1", value)
+                elif any(start <= position < end for start, end in bare) or _is_bare_address(entry, match, value):
+                    pass
                 elif not angle and _SPECIALS.search(value):
                     value = '"' + re.sub(r'(["\\])', r"\\\1", value) + '"'
             parts.append(value)
@@ -374,6 +380,14 @@ def _fill_address_entry(entry: str, values: Mapping[str, object]) -> str:
             angle = char == "<"
         position += 1
     return "".join(parts)
+
+
+def _is_bare_address(entry: str, match: re.Match[str], value: str) -> bool:
+    """Whether ``value`` is an address and the rest of ``entry`` is only a ``(comment)``."""
+    rest = entry[: match.start()] + entry[match.end() :]
+    if re.sub(r"\([^()]*\)", "", rest).strip() or re.search(r"[\s<>]", value.strip()):
+        return False
+    return _parse_mailbox(value)[0] is not None
 
 
 def _fill_addresses(text: str, values: Mapping[str, object], *, header: str = "the address header") -> str:
@@ -971,6 +985,8 @@ class Template:
             text_body = html_to_text(html_body or "")
         if not text_body.strip() and (html_body is None or not _HtmlFacts.of(html_body).images):
             raise TemplateError("the message body is empty once the placeholders are filled in")
+        if self.text is not None and html_body is not None and not _shows_content(html_body):
+            html_body = None  # blank for this row: clients would show it instead of the text
         return RenderedMessage(to=to, subject=subject, text=text_body, html=html_body, headers=headers)
 
 
@@ -1188,6 +1204,33 @@ def _decode(source: object, encoding: str, label: str) -> str:
     return re.sub(r"\r\n?", "\n", data)  # as reading a file in text mode does; web forms send CRLF
 
 
+# Elements that may stand in <head>; any other start tag ends it (its tags are optional in HTML).
+_HEAD_CONTENT = frozenset({"base", "link", "meta", "noscript", "script", "style", "template", "title", "html", "head"})
+
+
+def _end_head(tag: str, hidden: list[str]) -> None:
+    """Take a ``<head>`` without its end tag off the open ``hidden`` elements when ``tag`` starts the body."""
+    if tag == "body":
+        hidden.clear()
+    elif hidden == ["head"] and tag not in _HEAD_CONTENT:
+        hidden.pop()
+
+
+def _close_hidden(tag: str, hidden: list[str]) -> None:
+    if tag in hidden:
+        while hidden.pop() != tag:
+            pass
+
+
+def _feed(parser: HTMLParser, markup: str) -> None:
+    """Parse ``markup``; TemplateError for a declaration Python 3.10's parser cannot read (such as ``<![x]>``)."""
+    try:
+        parser.feed(markup)
+        parser.close()
+    except AssertionError as exc:
+        raise TemplateError(f"the HTML body cannot be read: {exc}") from None
+
+
 class _HtmlFacts(HTMLParser):
     """What an HTML body shows: its words of visible text, images, and accessibility attributes."""
 
@@ -1201,19 +1244,19 @@ class _HtmlFacts(HTMLParser):
         self.html_without_lang = False
         self.tables_without_role = 0
         self.header_cells = 0
-        self._hidden = 0
+        self._facts_hidden: list[str] = []  # open elements whose content is not shown
 
     @classmethod
     def of(cls, markup: str) -> _HtmlFacts:
         facts = cls()
-        facts.feed(markup)
-        facts.close()
+        _feed(facts, markup)
         return facts
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         names = {name for name, _ in attrs}
+        _end_head(tag, self._facts_hidden)
         if tag in self._HIDDEN:
-            self._hidden += 1
+            self._facts_hidden.append(tag)
         elif tag == "img":
             self.images += 1
             self.images_without_alt += "alt" not in names
@@ -1226,10 +1269,10 @@ class _HtmlFacts(HTMLParser):
 
     def handle_endtag(self, tag: str) -> None:
         if tag in self._HIDDEN:
-            self._hidden = max(0, self._hidden - 1)
+            _close_hidden(tag, self._facts_hidden)
 
     def handle_data(self, data: str) -> None:
-        if not self._hidden:
+        if not self._facts_hidden:
             self.words += len(data.split())
 
 
@@ -1358,6 +1401,7 @@ class _TextExtractor(HTMLParser):
         if tag in self._SKIP:
             self._txt_skip.append(tag)
             return
+        _end_head(tag, self._txt_skip)
         if self._txt_skip:
             return
         if "hidden" in values or _HIDDEN_STYLE.search(values.get("style", "")):
@@ -1419,9 +1463,7 @@ class _TextExtractor(HTMLParser):
                 self._txt_hidden = (hidden, depth - 1) if depth > 1 else None
             return
         if tag in self._SKIP:
-            if tag in self._txt_skip:
-                while self._txt_skip.pop() != tag:
-                    pass
+            _close_hidden(tag, self._txt_skip)
             return
         if self._txt_skip or tag in _VOID:
             return
@@ -1479,6 +1521,5 @@ def html_to_text(markup: str) -> str:
     preheader, are left out.
     """
     parser = _TextExtractor()
-    parser.feed(_COMMENT.sub("", markup))
-    parser.close()
+    _feed(parser, _COMMENT.sub("", markup))
     return parser.text()

@@ -692,6 +692,7 @@ def mail_merge(
     report.filtered = len(records) - len(kept)
     ids = {kept[index] + 1: pid for index, pid in enumerate(arms.ids)}  # data row -> id_field value
 
+    writes_eml = dry_run and (previewer or output_dir is not None)
     copied: set[str] = set()  # excluded addresses found in a Cc or Bcc and left out
     large: list[tuple[int, int]] = []  # (row, size) of messages over LARGE_MESSAGE
     large_html: list[tuple[int, int]] = []  # (row, size) of HTML parts over LARGE_HTML
@@ -761,7 +762,7 @@ def mail_merge(
                 if reached:
                     label = skip[normalize_address(reached[0])]
                     raise TemplateError(f"the message would reach {reached[0]}, which is excluded ({label})")
-            size = _check_writable(message)
+            size = _check_writable(message, keep_bcc=writes_eml)
             if max_message_size and size > max_message_size:
                 raise TemplateError(_too_large(size, max_message_size, files))
             if size > LARGE_MESSAGE:
@@ -1542,11 +1543,11 @@ def _clash_note(name: str) -> str:
     return f"two attachments are named {name!r}; mail clients rename one of them or save one over the other"
 
 
-def _check_writable(message: EmailMessage) -> int:
+def _check_writable(message: EmailMessage, *, keep_bcc: bool = False) -> int:
     """Serialize ``message`` as delivery will, so a header that cannot be written stops the run before any send.
 
-    A message with a ``Bcc`` is also serialized with it, as a dry run's
-    ``.eml`` file holds it.
+    With ``keep_bcc`` it is also serialized with its ``Bcc``, as a dry run's
+    ``.eml`` file holds it. A real send never writes that header.
 
     Returns:
         The size of the message as sent (without ``Bcc``), in bytes.
@@ -1555,7 +1556,7 @@ def _check_writable(message: EmailMessage) -> int:
         MessageError: for any failure, with the standard library's reason.
     """
     try:
-        if "Bcc" in message or "Resent-Bcc" in message:
+        if keep_bcc and ("Bcc" in message or "Resent-Bcc" in message):
             wire_bytes(message, keep_bcc=True)
         return len(wire_bytes(message))
     except MessageError:

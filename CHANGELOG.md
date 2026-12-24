@@ -47,6 +47,10 @@
 - A no-contact holdout arm: `mail_merge(seed=..., holdout_weight=W)` and `--holdout-weight W` add an arm named `holdout` with weight W next to the templates'. Its people are validated, assigned and recorded in the table with status `holdout`, and never sent anything: they are skipped with "holdout: the no-contact arm", are not logged one by one, and do not count toward `limit`. With a holdout, `seed` works with one template. A later run can send the winning text to the holdout with `--variants-from` and `--variant-map holdout=winner`.
 
 ### Fixed
+- A non-ASCII `List-Id` or other `List-` header keeps its `<id>` or `<URI>` readable and encodes only the text around it.
+- HTML without `</head>` or `<body>` is no longer taken for blank, and a row whose HTML comes out blank is sent as text only. A template with a declaration such as `<![x]>` gets a one-line error on Python 3.10.
+- `{netid}@example.org`, `{first}.{last}@example.org` and `{email} (name)` work in address headers; their values were quoted as display names.
+- A `Bcc` that only a dry run's `.eml` file would write no longer fails validation of a real send.
 - A second Ctrl-C right after the last bytes of a message left no longer logs it `failed`, which made resume send it again; it is logged `uncertain`. A custom transport's `2xx` reply for the `To` address counts as accepted. A torn last line of a log that names a recipient is put back if its replacement cannot be written, a last line of spaces is accepted, and on macOS log records are flushed out of the drive's cache.
 - Postfix's idle-timeout reply (`421 4.4.2 ... timeout exceeded`) is retried on a new connection; it was taken for a sending limit and stopped the run.
 - Under `nohup`, closing the terminal no longer stops a run: signals the process was started to ignore stay ignored.
