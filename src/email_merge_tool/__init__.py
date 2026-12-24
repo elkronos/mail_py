@@ -15,6 +15,7 @@ import logging
 
 __version__ = "0.2.0"
 
+from .bounces import Bounce, read_bounces  # noqa: E402
 from .data import (  # noqa: E402
     DataError,
     Issue,
@@ -85,6 +86,8 @@ __all__ = [
     "read_log",
     "sent_addresses",
     "bounced_addresses",
+    "Bounce",
+    "read_bounces",
     "PRESETS",
     "SMTPConfig",
     "SMTPTransport",

@@ -125,7 +125,8 @@ borrows a `5.1.x` code (Microsoft's `5.1.90`), are `failed`, and resume tries
 them again. Resume checks `bounced` lines written by earlier versions with
 the same rule, and those that no longer qualify, such as `5.1.90`, are tried
 again, with a warning in the preview. Bounces reported
-later by email (after the server accepted the message) never reach the log.
+later by email (after the server accepted the message) never reach the log;
+collect them [from the mailbox](#bounces-that-arrive-by-email).
 
 ### What resume guarantees
 
@@ -142,6 +143,30 @@ it. The limits:
   warns before it happens.
 - Runs without a log (`--no-log`), runs with another log file, and one person
   on two addresses are not covered.
+
+## Bounces that arrive by email
+
+Many servers accept a message first and report an unknown mailbox later, in a
+bounce message to the [envelope sender](sending.md#bounce-address-envelope-sender).
+Save those messages as `.eml` files in a folder, or export the mailbox as an
+mbox file (Thunderbird and Google Takeout write one), and collect the
+addresses:
+
+```bash
+email-merge bounces bounce-mail/ --log invite.jsonl -o bounced.txt
+email-merge -t reminder.txt -d panel.csv --exclude bounced.txt --send --log reminder1.jsonl
+```
+
+Only mailboxes refused for good are listed, by the same rule as the log's
+`bounced` status. Full mailboxes, spam refusals and delays are counted and
+left out. Running it again adds the new addresses only, and lines you wrote
+in the file are kept. Anyone can send a forged bounce, so pass `--log`: an
+address the log doesn't record as sent is then ignored.
+
+It reads standard bounce messages (RFC 3464). A server that answers with
+plain text only is passed over, so look through what is left in the mailbox.
+In Python, `read_bounces(path)` returns every reported recipient with its
+status and the `Message-ID` of the message that bounced.
 
 ## Limits (daily quotas)
 

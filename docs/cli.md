@@ -66,6 +66,22 @@ Without `--send`, the command validates everything, prints the first message
 The SMTP password comes from the `EMAIL_MERGE_PASSWORD` environment variable,
 or an interactive prompt.
 
+## Command: bounces
+
+```bash
+email-merge bounces bounce-mail/ --log invite.jsonl -o bounced.txt
+```
+
+It reads bounce messages and adds the addresses whose mailboxes don't exist or
+are disabled to a list for `--exclude`. See
+[bounces that arrive by email](guide/resume.md#bounces-that-arrive-by-email).
+
+| Option | Meaning |
+| --- | --- |
+| `PATH ...` | `.eml` files, mbox files, or folders of messages. |
+| `-o, --output FILE` | Add the addresses that are not in this `.txt` list yet. Without it they are printed. |
+| `--log LOG` | Keep only addresses LOG records as `sent` or `uncertain`. Repeatable. |
+
 ## Exit codes
 
 | Code | Meaning |

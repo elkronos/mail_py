@@ -10,16 +10,19 @@ import signal
 import subprocess
 import sys
 import threading
+import unicodedata
 from collections.abc import Sequence
 from email.utils import parseaddr
 from pathlib import Path
 from typing import Any
 
 from . import __version__
-from .data import DataError, _parse_where
+from ._files import write_private
+from .bounces import read_bounces
+from .data import DataError, _parse_where, load_address_list
 from .experiment import HOLDOUT
 from .merge import MergeReport, Result, mail_merge
-from .sendlog import LOG_STATUSES, _scan
+from .sendlog import LOG_STATUSES, _scan, sent_addresses
 from .templates import TemplateError, load_template
 from .transport import PRESETS, FatalSendError, RunStoppedError, SMTPConfig, SMTPTransport
 
@@ -38,6 +41,9 @@ a dropped connection), run the same command again with --resume added: people
 the log records as sent are skipped. Without --resume, a log that already
 records sent messages is refused, so repeating a command with the same log
 cannot email everyone a second time.
+
+other commands (each has its own --help):
+  email-merge bounces    list the addresses that bounced, from mail files
 
 examples:
   email-merge -t invite.txt -d people.csv --from "Lab <lab@example.org>"
@@ -287,7 +293,80 @@ def _template_option(value: str) -> tuple[str | None, str]:
     return name.strip(), path
 
 
+def _bounces_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="email-merge bounces",
+        description="Read bounce messages and list the addresses whose mailboxes do not exist or are disabled, "
+        "for use with --exclude. Nothing is sent.",
+    )
+    p.add_argument("mail", nargs="+", metavar="PATH", help=".eml file, mbox file, or a folder of messages")
+    p.add_argument(
+        "-o", "--output", metavar="FILE", help="add the new addresses to this .txt list (default: print them)"
+    )
+    p.add_argument("--log", action="append", metavar="LOG", help="keep only addresses LOG says were sent; repeatable")
+    return p
+
+
+def _bounces_main(argv: Sequence[str]) -> int:
+    """``email-merge bounces``: write the permanent bounces in mail files as an exclusion list."""
+    args = _bounces_parser().parse_args(argv)
+    try:
+        bounces = read_bounces(args.mail)
+        hard = {b.address: b for b in bounces if b.permanent}
+        notes = [f"{len(hard)} permanent bounce(s)"]
+        other = {b.address for b in bounces if b.action in ("failed", "delayed")} - hard.keys()
+        if other:
+            notes.append(f"{len(other)} address(es) with temporary or other failures left out")
+        if args.log:
+            for log in args.log:
+                if not Path(log).is_file():
+                    raise DataError(f"send log not found: {log}")
+            sent = set().union(*(sent_addresses(log) for log in args.log))
+            unknown = hard.keys() - sent
+            hard = {address: b for address, b in hard.items() if address in sent}
+            if unknown:
+                notes.append(f"{len(unknown)} not in the log left out")
+        path = Path(args.output) if args.output else None
+        if path is not None and path.suffix.lower() != ".txt":
+            raise DataError(f"--output needs a .txt file, got {path}")
+        known = load_address_list(path) if path is not None and path.exists() else set()
+        lines = [
+            f"{address}  # {_printable(b.detail or b.status)[:120]}\n"
+            for address, b in sorted(hard.items())
+            if address not in known
+        ]
+        if path is None:
+            sys.stdout.write("".join(lines))
+        elif lines:
+            before = path.read_bytes() if path.exists() else b""
+            if before and not before.endswith(b"\n"):
+                before += b"\n"
+            write_private(path, before + "".join(lines).encode("utf-8"))
+            notes.append(f"{len(lines)} added to {path}")
+        else:
+            notes.append(f"nothing new for {path}")
+    except (DataError, OSError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    print("; ".join(notes), file=sys.stderr)
+    return 0
+
+
+def _printable(text: str) -> str:
+    """``text`` with control, bidirectional and other invisible characters shown as escapes."""
+    return "".join(
+        c if unicodedata.category(c) not in ("Cc", "Cf", "Cs", "Zl", "Zp") else c.encode("unicode_escape").decode()
+        for c in text
+    )
+
+
+_COMMANDS = {"bounces": _bounces_main}
+
+
 def main(argv: Sequence[str] | None = None) -> int:
+    words = list(sys.argv[1:] if argv is None else argv)
+    if words and words[0] in _COMMANDS:
+        return _COMMANDS[words[0]](words[1:])
     parser = build_parser()
     args = parser.parse_args(argv)
     if args.send and not (args.service or args.host):

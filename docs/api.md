@@ -89,3 +89,9 @@ Everything below can be imported from `email_merge_tool`.
 ::: email_merge_tool.sent_addresses
 
 ::: email_merge_tool.bounced_addresses
+
+## Bounces
+
+::: email_merge_tool.read_bounces
+
+::: email_merge_tool.Bounce

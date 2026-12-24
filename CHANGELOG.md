@@ -3,6 +3,7 @@
 ## Unreleased
 
 ### Added
+- `email-merge bounces PATH -o bounced.txt` and `read_bounces()` collect the addresses of dead mailboxes from bounce messages (`.eml` files, mbox files or folders) into a list for `--exclude`. `--log` keeps only addresses that were sent the mailing, so a forged bounce cannot suppress someone else.
 - Local images in an HTML template (`<img src="logo.png">`) are sent inside the message as inline `cid:` images, read from the template's folder or `image_dir=`. A missing file, or one outside that folder, fails validation. Such images used to reach recipients as broken links.
 - Markdown templates: a `.md` file, or `parse_template(..., format="markdown")`, becomes an HTML body with a generated text part. It needs the new `markdown` extra.
 - `Reply-To`, `Cc` and `Bcc` accept Outlook-style `;` between addresses, in templates and in data cells (`lee@example.org; dean@example.org`), and the message lists them separated by commas; an empty entry such as a trailing comma is dropped. A value with a part that is not an address fails its row naming that part, with a hint when semicolons are involved, and group syntax gets its own message. Such values used to fail with a bare "invalid address in Cc".
