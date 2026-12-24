@@ -58,6 +58,10 @@ Everything below can be imported from `email_merge_tool`.
 
 ::: email_merge_tool.SMTPConfig
 
+::: email_merge_tool.Secret
+
+::: email_merge_tool.DKIMConfig
+
 ::: email_merge_tool.Transport
 
 ::: email_merge_tool.SMTPTransport

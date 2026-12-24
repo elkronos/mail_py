@@ -9,7 +9,7 @@ import re
 import smtplib
 import ssl
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from email.errors import MessageError
 from email.message import EmailMessage, Message
@@ -17,7 +17,9 @@ from email.utils import getaddresses
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol, TextIO, TypeVar, runtime_checkable
 
+from ._dkim import DKIMConfig
 from ._files import make_private_dir, open_private, refuse_link, write_private
+from ._secret import Secret, reveal
 from .errors import EmailMergeError
 from .message import wire_bytes
 
@@ -26,6 +28,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     "PRESETS",
+    "SERVICE_LOGINS",
     "SMTPConfig",
     "Transport",
     "SMTPTransport",
@@ -50,7 +53,39 @@ PRESETS: dict[str, tuple[str, int, str]] = {
     # Outlook.com / Hotmail and Microsoft 365 use STARTTLS on 587, not port 465.
     "outlook": ("smtp-mail.outlook.com", 587, "starttls"),
     "office365": ("smtp.office365.com", 587, "starttls"),
+    # Sending services. Their login is not the From address; see SERVICE_LOGINS.
+    "brevo": ("smtp-relay.brevo.com", 587, "starttls"),
+    "mailgun": ("smtp.mailgun.org", 587, "starttls"),
+    "mailgun-eu": ("smtp.eu.mailgun.org", 587, "starttls"),
+    "postmark": ("smtp.postmarkapp.com", 587, "starttls"),
+    "sendgrid": ("smtp.sendgrid.net", 587, "starttls"),
 }
+
+#: What to log in with at the services where it is not the sender's address.
+SERVICE_LOGINS: dict[str, str] = {
+    "brevo": "the SMTP login shown under SMTP & API",
+    "mailgun": "the SMTP user of your domain, such as postmaster@mg.example.org",
+    "mailgun-eu": "the SMTP user of your domain, such as postmaster@mg.example.org",
+    "postmark": "your server API token, which is the password too",
+    "sendgrid": "the word apikey, with an API key as the password",
+    "ses": "the user name of your SES SMTP credentials",
+}
+
+
+def _service(name: str) -> tuple[str, int, str]:
+    """The host, port and security of a preset, or of ``ses:REGION`` (Amazon SES)."""
+    service, _, region = name.strip().lower().partition(":")
+    if service == "ses":
+        if not re.fullmatch(r"[a-z]{2}(-[a-z]+)+-\d", region):
+            raise ValueError(
+                "Amazon SES needs its region: --service ses:eu-west-1 (from_service('ses:eu-west-1', ...))"
+            )
+        return f"email-smtp.{region}.amazonaws.com", 587, "starttls"
+    if region or service not in PRESETS:
+        raise ValueError(
+            f"unknown service {name!r}; choose from {', '.join(sorted(PRESETS))} or ses:REGION, or give a host"
+        )
+    return PRESETS[service]
 
 
 class PermanentSendError(EmailMergeError):
@@ -140,36 +175,64 @@ class SMTPConfig:
         security: ``"ssl"`` (implicit TLS), ``"starttls"``, or ``"none"``
             (only for a local relay or test server; credentials are refused).
         username: Login name; ``None`` to skip authentication.
-        password: Login secret (for Gmail, an app password).
+        password: Login secret (for Gmail, an app password), as text or a
+            :class:`~email_merge_tool.Secret`.
         timeout: Socket timeout in seconds.
+        oauth2_token: An OAuth 2.0 access token to log in with instead of a
+            password (SASL XOAUTH2, which Microsoft and Google use), or a
+            function that returns one. The function is called for every
+            connection, so a token that expires during a long run is renewed.
+        ca_file: PEM file of certificate authorities to trust besides the
+            system's, for a server with a certificate of your organization.
+
+    Raises:
+        ValueError: a value is out of range, or a login would go over an
+            unencrypted connection.
     """
 
     host: str
     port: int
     security: str = "starttls"
     username: str | None = None
-    password: str | None = None
+    password: str | Secret | None = None
     timeout: float = 30.0
+    oauth2_token: str | Secret | Callable[[], str | Secret] | None = None
+    ca_file: str | Path | None = None
 
     def __post_init__(self) -> None:
         if self.security not in {"ssl", "starttls", "none"}:
             raise ValueError("security must be 'ssl', 'starttls' or 'none'")
+        if not isinstance(self.host, str) or not self.host.strip() or re.search(r"[\s/@]", self.host):
+            raise ValueError(f"host must be a server name such as smtp.example.org, not {self.host!r}")
+        if isinstance(self.port, bool) or not isinstance(self.port, int) or not 1 <= self.port <= 65535:
+            raise ValueError(f"port must be a whole number from 1 to 65535, not {self.port!r}")
+        if not isinstance(self.timeout, (int, float)) or not 0 < self.timeout < float("inf"):
+            raise ValueError(f"timeout must be a number of seconds above 0, not {self.timeout!r}")
+        if self.oauth2_token is not None and self.password:
+            raise ValueError("give a password or oauth2_token, not both")
+        if self.oauth2_token is not None and not self.username:
+            raise ValueError("oauth2_token needs username, the mailbox the token is for")
+        if self.security == "none" and self.oauth2_token is not None:
+            raise ValueError("refusing to send a token over an unencrypted connection")
         if self.security == "none" and self.password:
             raise ValueError("refusing to send a password over an unencrypted connection")
 
     @classmethod
-    def from_service(cls, service: str, username: str | None = None, password: str | None = None) -> SMTPConfig:
-        """Settings for a named provider in :data:`PRESETS`."""
-        try:
-            host, port, security = PRESETS[service.lower()]
-        except KeyError:
-            raise ValueError(f"unknown service {service!r}; choose from {', '.join(PRESETS)} or give a host") from None
-        return cls(host, port, security, username, password)
+    def from_service(
+        cls, service: str, username: str | None = None, password: str | Secret | None = None, **options: Any
+    ) -> SMTPConfig:
+        """Settings for a named provider in :data:`PRESETS`, or ``ses:REGION`` for Amazon SES.
+
+        ``options`` are other settings, such as ``oauth2_token`` or ``timeout``.
+        """
+        host, port, security = _service(service)
+        return cls(host, port, security, username, password, **options)
 
     def __repr__(self) -> str:  # never show the password in logs or tracebacks
         return (
             f"SMTPConfig(host={self.host!r}, port={self.port}, security={self.security!r}, "
-            f"username={self.username!r}, password={'***' if self.password else None})"
+            f"username={self.username!r}, password={'***' if self.password else None}"
+            f"{', oauth2_token=***' if self.oauth2_token is not None else ''})"
         )
 
 
@@ -536,6 +599,11 @@ def _open_error(cfg: SMTPConfig, step: str, exc: BaseException) -> str:
     """Explain a failure in :meth:`SMTPTransport.open` by the step it happened in."""
     where = f"{cfg.host}:{cfg.port}"
     if isinstance(exc, smtplib.SMTPAuthenticationError):
+        if cfg.oauth2_token is not None:
+            return (
+                f"login to {cfg.host} as {cfg.username} with an OAuth2 token failed ({_reason(exc)}). Check that the "
+                "token is not expired, allows SMTP sending, and is for that mailbox."
+            )
         return (
             f"login to {cfg.host} failed ({_reason(exc)}). For Gmail use an app password; "
             "some providers (notably Microsoft) no longer accept passwords for SMTP."
@@ -543,7 +611,8 @@ def _open_error(cfg: SMTPConfig, step: str, exc: BaseException) -> str:
     if isinstance(exc, ssl.SSLCertVerificationError):
         return (
             f"the TLS certificate of {cfg.host} could not be verified ({exc.verify_message or exc}). "
-            "Check the host name, which must be one the certificate names."
+            "Check the host name, which must be one the certificate names. If your organization signs its own "
+            "certificates, name its CA file (--ca-file, ca_file=)."
         )
     if isinstance(exc, ssl.SSLError):
         if step == "connect":  # implicit TLS starts while connecting
@@ -573,6 +642,66 @@ def _open_error(cfg: SMTPConfig, step: str, exc: BaseException) -> str:
     if cfg.port == 465 and cfg.security != "ssl":
         hint = "port 465 usually expects implicit TLS, so use --security ssl (security='ssl')"
     return f"could not connect to {where} ({_reason(exc)}); {hint}."
+
+
+def _tls_context(cfg: SMTPConfig) -> ssl.SSLContext:
+    """TLS 1.2 or newer with certificate and host name checks, also trusting ``cfg.ca_file``."""
+    context = ssl.create_default_context()
+    context.minimum_version = max(context.minimum_version, ssl.TLSVersion.TLSv1_2)
+    if cfg.ca_file is not None:
+        try:
+            context.load_verify_locations(cafile=str(cfg.ca_file))
+        except OSError as exc:  # ssl.SSLError for a file without certificates is one
+            raise FatalSendError(f"the CA file {cfg.ca_file} cannot be used ({exc.strerror or exc})") from None
+    return context
+
+
+def _oauth2_token(cfg: SMTPConfig) -> str | None:
+    token = cfg.oauth2_token
+    if token is None:
+        return None
+    if callable(token):
+        try:
+            token = token()
+        except FatalSendError:
+            raise
+        except Exception as exc:
+            raise FatalSendError(f"could not get an OAuth2 token: {exc or type(exc).__name__}") from exc
+    text = reveal(token).strip() if isinstance(token, (str, Secret)) else ""
+    if not text or not text.isascii() or any(c.isspace() or ord(c) < 32 for c in text):
+        raise FatalSendError("the OAuth2 token is empty or is not a single word; nothing was sent to the server")
+    return text
+
+
+def _xoauth2(smtp: smtplib.SMTP, username: str, token: str) -> None:
+    """Log in with SASL XOAUTH2, as Google and Microsoft define it."""
+
+    def respond(challenge: bytes | None = None) -> str:
+        # On a refusal the server sends its reason as a challenge and waits for an empty answer.
+        return f"user={username}\x01auth=Bearer {token}\x01\x01" if challenge is None else ""
+
+    smtp.ehlo_or_helo_if_needed()
+    if not smtp.has_extn("auth"):
+        raise smtplib.SMTPNotSupportedError("SMTP AUTH extension not supported by server.")
+    smtp.auth("XOAUTH2", respond)
+
+
+def _trace(smtp: smtplib.SMTP, emit: Callable[[str], None]) -> list[bool]:
+    """Pass the conversation to ``emit``; while the returned flag is set, what is sent is hidden."""
+    hide = [False]
+
+    def write(*args: object) -> None:
+        kind = str(args[0]) if args else ""
+        text = " ".join(str(a) for a in args[1:])
+        if kind == "send:" and hide[0]:
+            text = "(login data hidden)"
+        elif kind == "send:" and len(text) > 300:
+            text = f"(message, {len(text)} characters)"
+        emit(f"{kind} {text}")
+
+    smtp.set_debuglevel(1)
+    setattr(smtp, "_print_debug", write)  # noqa: B010 - private in smtplib, whose own version prints passwords
+    return hide
 
 
 class SMTPTransport:
@@ -608,18 +737,36 @@ class SMTPTransport:
         backoff: Base of the exponential delay between retries, in seconds.
         data_timeout: Seconds to wait for the server's reply after the
             message data (RFC 5321 section 4.5.3.2.6 recommends 10 minutes).
+        dkim: Sign each message (see :class:`~email_merge_tool.DKIMConfig`).
+        debug: Called with each line of the SMTP conversation. Login data
+            and message contents are left out; addresses are not.
     """
 
     #: It sends mail; :func:`~email_merge_tool.mail_merge` uses it only with ``dry_run=False``.
     delivers = True
 
     def __init__(
-        self, config: SMTPConfig, *, max_retries: int = 3, backoff: float = 2.0, data_timeout: float | None = 600.0
+        self,
+        config: SMTPConfig,
+        *,
+        max_retries: int = 3,
+        backoff: float = 2.0,
+        data_timeout: float | None = 600.0,
+        dkim: DKIMConfig | None = None,
+        debug: Callable[[str], None] | None = None,
     ) -> None:
+        if isinstance(max_retries, bool) or not isinstance(max_retries, int) or max_retries < 0:
+            raise ValueError(f"max_retries must be a whole number, 0 or more, not {max_retries!r}")
+        if not 0 <= backoff < float("inf"):
+            raise ValueError(f"backoff must be a number of seconds, 0 or more, not {backoff!r}")
+        if data_timeout is not None and not data_timeout > 0:
+            raise ValueError(f"data_timeout must be above 0 or None, not {data_timeout!r}")
         self.config = config
         self.max_retries = max_retries
         self.backoff = backoff
         self.data_timeout = data_timeout
+        self.dkim = dkim
+        self.debug = debug
         #: True when the last send was interrupted (e.g. Ctrl-C) after the
         #: message was written, so it may have been delivered.
         self.unconfirmed = False
@@ -648,7 +795,13 @@ class SMTPTransport:
                 (connecting, TLS or login) and what to try.
         """
         cfg = self.config
-        context = ssl.create_default_context()
+        context = _tls_context(cfg)
+        if self.dkim is not None:
+            try:  # so a missing extra or a bad key stops the run before anything is sent
+                self.dkim.sign(b"From: test@example.org\r\n\r\ntest\r\n")
+            except EmailMergeError as exc:
+                raise FatalSendError(str(exc)) from None
+        token = _oauth2_token(cfg)
         smtp: smtplib.SMTP | None = None
         step = "connect"
         try:
@@ -656,12 +809,18 @@ class SMTPTransport:
                 smtp = smtplib.SMTP_SSL(cfg.host, cfg.port, timeout=cfg.timeout, context=context)
             else:
                 smtp = smtplib.SMTP(cfg.host, cfg.port, timeout=cfg.timeout)
-                if cfg.security == "starttls":
-                    step = "starttls"
-                    smtp.starttls(context=context)
+            hide = _trace(smtp, self.debug) if self.debug is not None else [False]
+            if cfg.security == "starttls":
+                step = "starttls"
+                smtp.starttls(context=context)
             if cfg.username:
                 step = "login"
-                smtp.login(cfg.username, cfg.password or "")
+                hide[0] = True
+                if token is not None:
+                    _xoauth2(smtp, cfg.username, token)
+                else:
+                    smtp.login(cfg.username, reveal(cfg.password or ""))
+                hide[0] = False
             step = "ehlo"
             smtp.ehlo_or_helo_if_needed()  # so the server's SIZE is known before the first message
         except (OSError, smtplib.SMTPException) as exc:
@@ -734,6 +893,11 @@ class SMTPTransport:
                     smtp = self._smtp
                     assert smtp is not None
                     payload, options = _wire(smtp, message, sender, pending)
+                    if self.dkim is not None:
+                        try:
+                            payload = self.dkim.sign(payload)
+                        except EmailMergeError as exc:
+                            raise FatalSendError(str(exc)) from None
                     phase = _DataPhase(smtp, self.data_timeout)
                     holds_main = any(address in main for address in pending)
                     with phase:

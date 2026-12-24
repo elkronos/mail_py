@@ -6,6 +6,7 @@ the bytes on the wire are what a provider would see.
 """
 
 import asyncio
+import base64
 import os
 import socket
 import ssl
@@ -21,8 +22,10 @@ from aiosmtpd.controller import Controller  # noqa: E402
 
 from email_merge_tool import (  # noqa: E402
     AccountRefusedError,
+    DKIMConfig,
     FatalSendError,
     PermanentSendError,
+    Secret,
     SMTPConfig,
     SMTPTransport,
     Template,
@@ -901,3 +904,98 @@ def test_excluded_cc_and_bcc_are_not_delivered(server, people, sleeps, tmp_path)
     assert [str(i) for i in report.issues if "left out" in i.message] == [
         "warning: row 1: Cc: left out optout@example.org, which is excluded (exclude= list)"
     ]
+
+
+def test_a_ca_file_is_trusted(serve, people, ca, tmp_path):
+    server = serve(tls_context=_server_context(ca))
+    ca.cert_pem.write_to_path(str(tmp_path / "ca.pem"))
+    transport = SMTPTransport(SMTPConfig("127.0.0.1", server.port, ca_file=tmp_path / "ca.pem"))
+    assert mail_merge(TPL, people[:1], sender=SENDER, dry_run=False, transport=transport).sent == 1
+    (tmp_path / "ca.pem").write_text("no certificate")
+    with pytest.raises(FatalSendError, match="CA file .* cannot be used"):
+        transport.open()
+
+
+@pytest.fixture
+def login_server(serve, monkeypatch, ca):
+    """A STARTTLS server that takes the user team and records what came with each login."""
+    from aiosmtpd.smtp import AuthResult
+
+    logins = []
+
+    class Oauth:
+        async def auth_XOAUTH2(self, server, args):
+            blob = args[1] if len(args) > 1 else await server.challenge_auth("")
+            logins.append(base64.b64decode(blob) if isinstance(blob, str) else blob)
+            if b"Bearer good" in logins[-1]:
+                return AuthResult(success=True, auth_data="team")
+            await server.challenge_auth('{"status":"401"}')  # as Microsoft and Google do; the client answers ""
+            return AuthResult(success=False, handled=False)
+
+    def password(server, session, envelope, mechanism, data):
+        logins.append((data.login, data.password))
+        return AuthResult(success=data.password == b"pw")
+
+    monkeypatch.setattr(Handler, "auth_XOAUTH2", Oauth.auth_XOAUTH2, raising=False)
+    _trust(monkeypatch, ca)
+    server = serve(tls_context=_server_context(ca), authenticator=password, auth_required=True)
+    server.logins = logins
+    return server
+
+
+def test_oauth2_token_is_fetched_for_every_connection(login_server, people, sleeps):
+    tokens = []
+
+    def token():
+        tokens.append(1)
+        return Secret(f"good{len(tokens)}")
+
+    config = SMTPConfig("127.0.0.1", login_server.port, username="team@example.org", oauth2_token=token)
+    login_server.data = [None, "421 4.3.2 restarting"]
+    report = mail_merge(TPL, people[:2], sender=SENDER, dry_run=False, transport=SMTPTransport(config))
+    assert report.sent == 2
+    assert login_server.logins == [f"user=team@example.org\x01auth=Bearer good{n}\x01\x01".encode() for n in (1, 2)]
+    assert "good" not in repr(config)
+
+
+def test_a_refused_oauth2_token_stops_the_run(login_server, people):
+    for token, problem in (("stale", "with an OAuth2 token failed"), (lambda: 1 / 0, "could not get an OAuth2 token")):
+        config = SMTPConfig("127.0.0.1", login_server.port, username="team", oauth2_token=token)
+        with pytest.raises(FatalSendError, match=problem):
+            mail_merge(TPL, people, sender=SENDER, dry_run=False, transport=SMTPTransport(config))
+    assert login_server.delivered == []
+
+
+def test_debug_shows_the_conversation_without_the_password(login_server, people):
+    lines = []
+    config = SMTPConfig("127.0.0.1", login_server.port, username="team", password=Secret("pw"))
+    transport = SMTPTransport(config, debug=lines.append)
+    row = dict(people[0], first_name="Q" * 400)
+    assert mail_merge(TPL, [row], sender=SENDER, dry_run=False, transport=transport).sent == 1
+    text = "\n".join(lines)
+    assert "ann@example.org" in text and "login data hidden" in text and "(message, " in text
+    assert "QQQ" not in text and "AUTH PLAIN" not in text.replace("250-AUTH", "").split("login data")[1][:20]
+    assert base64.b64encode(b"\0team\0pw").decode() not in text
+
+
+def test_dkim_signature_verifies(server, people, tmp_path):
+    dkim = pytest.importorskip("dkim")
+    rsa = pytest.importorskip("cryptography.hazmat.primitives.asymmetric.rsa")
+    from cryptography.hazmat.primitives import serialization as pem
+
+    key = rsa.generate_private_key(65537, 2048)
+    (tmp_path / "key.pem").write_bytes(
+        key.private_bytes(pem.Encoding.PEM, pem.PrivateFormat.TraditionalOpenSSL, pem.NoEncryption())
+    )
+    public = key.public_key().public_bytes(pem.Encoding.DER, pem.PublicFormat.SubjectPublicKeyInfo)
+    record = b"v=DKIM1; k=rsa; p=" + base64.b64encode(public)
+    transport = plain(server, dkim=DKIMConfig("mail", "example.org", tmp_path / "key.pem"))
+    options = dict(sender=SENDER, dry_run=False, transport=transport, list_unsubscribe="<https://example.org/u>")
+    assert mail_merge(TPL, people[:1], **options).sent == 1
+    signed = server.delivered[0].content
+    assert dkim.verify(signed, dnsfunc=lambda name, timeout=5: record)
+    assert b"list-unsubscribe" in signed.split(b"b=")[0].lower()
+    assert not dkim.verify(signed.replace(b"Welcome", b"Goodbye"), dnsfunc=lambda name, timeout=5: record)
+    (tmp_path / "key.pem").write_text("not a key")
+    with pytest.raises(FatalSendError, match="DKIM signing failed"):
+        transport.open()

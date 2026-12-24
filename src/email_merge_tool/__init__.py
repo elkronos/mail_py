@@ -15,6 +15,8 @@ import logging
 
 __version__ = "0.2.0"
 
+from ._dkim import DKIMConfig  # noqa: E402
+from ._secret import Secret  # noqa: E402
 from .bounces import Bounce, read_bounces  # noqa: E402
 from .data import (  # noqa: E402
     DataError,
@@ -42,6 +44,7 @@ from .templates import (  # noqa: E402
 )
 from .transport import (  # noqa: E402
     PRESETS,
+    SERVICE_LOGINS,
     AccountRefusedError,
     DryRunTransport,
     FatalSendError,
@@ -89,6 +92,9 @@ __all__ = [
     "Bounce",
     "read_bounces",
     "PRESETS",
+    "SERVICE_LOGINS",
+    "Secret",
+    "DKIMConfig",
     "SMTPConfig",
     "SMTPTransport",
     "DryRunTransport",

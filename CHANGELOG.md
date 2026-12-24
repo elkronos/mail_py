@@ -3,6 +3,10 @@
 ## Unreleased
 
 ### Added
+- OAuth2 logins: `SMTPConfig(oauth2_token=...)` takes a token or a function that returns one, called for every connection. Outlook.com needs this, and Microsoft 365 soon will.
+- Presets for Amazon SES (`ses:REGION`), Postmark, Mailgun, SendGrid and Brevo.
+- DKIM signing for relays that don't sign (`DKIMConfig`, `SMTPTransport(dkim=...)`), with the new `dkim` extra.
+- `SMTPConfig(ca_file=...)` for servers with a private certificate authority, `Secret` for passwords that stay masked, and `SMTPTransport(debug=...)` for the SMTP conversation without login data.
 - Recipients and exclusion lists from Excel workbooks (`.xlsx`), with `--sheet` and the new `xlsx` extra. Whole numbers, leading zeros and dates read as Excel shows them, and hidden rows get a warning.
 - `--encoding` and `--delimiter` (`encoding=`, `delimiter=`). Semicolon, tab and UTF-16 exports from Excel are recognized, and a file that is not UTF-8 is read as Windows-1252 with a warning instead of refused.
 - polars DataFrames as recipient data.
@@ -111,6 +115,7 @@
 - The survey example's `analyze.py` reads the table with `read_assignments` and the arms and strata from its design record, matches responders with the tool's address parser (a line such as `Bo Chen <bo1@example.edu>` used to be missed), prints the rates per stratum, adds a stratum-weighted difference next to the pooled one, leaves out people recorded as `excluded`, lists responders who are not in the table, and exits with 1 and "run wave1.py first" when there is no table. It used to have the arm names written into it. `wave1.py` prints `report.balance()`, and the example's table and design record are in the repository.
 
 ### Changed
+- TLS 1.2 is the oldest version accepted, and `SMTPConfig` and `SMTPTransport` refuse values out of range (host, port, timeout, retries) when created, not at the first send.
 - Paths in the `--attachment-field` column are read from the recipient file's folder (they were read from the working directory) and must stay in it, so data from other people cannot attach any file on the computer. `--attachment-root` (`attachment_root=`) names another folder.
 - Every loaded record has every column, and two column names that differ only in surrounding spaces are an error. A column named `Email` is used for `--to-field email`, with a warning.
 - JSON numbers stay as written: `1.10` was sent as `1.1`.

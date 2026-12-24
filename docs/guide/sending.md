@@ -14,6 +14,7 @@
 | `gmail` | smtp.gmail.com | 465, implicit TLS | Your address and an **app password** |
 | `outlook` | smtp-mail.outlook.com | 587, STARTTLS | See the Microsoft note below |
 | `office365` | smtp.office365.com | 587, STARTTLS | See the Microsoft note below |
+| [sending services](#sending-services-and-relays) | see below | 587, STARTTLS | See the table |
 | (custom) | `--host` | `--port`, `--security ssl\|starttls\|none` | `--username` |
 
 TLS certificates are always verified (`ssl.create_default_context()`).
@@ -32,24 +33,94 @@ large list over several days, with `--resume`.
 
 ### Microsoft (Outlook.com, Microsoft 365)
 
-Microsoft has been retiring password-based ("basic") authentication for SMTP,
-in favor of OAuth 2.0, which this tool doesn't implement yet. Depending on
-your account type and tenant settings, logging in with a password may fail
-with a 535 error. In that case, use your organization's SMTP relay or a
-transactional email service. Check Microsoft's current documentation for your
-account type.
+Microsoft is ending password logins ("basic authentication") for SMTP:
 
-### A transactional email service or relay
+- **Outlook.com, Hotmail and Live** accounts stopped accepting them in
+  September 2024. Log in with an [OAuth2 token](#oauth2-tokens).
+- **Microsoft 365** (Exchange Online): Microsoft has announced that password
+  logins for SMTP will be off by default for existing tenants at the end of
+  December 2026, that administrators can turn them back on for a time, and
+  that new tenants will not have them. The dates have moved before, so check
+  the Exchange Team blog. SMTP AUTH must also be enabled for the mailbox,
+  which many tenants turn off.
 
-For more than a few hundred messages, a transactional service (Amazon SES,
-Postmark, Mailgun, SendGrid and others) or an institutional relay gives better
-deliverability and higher limits. All of them offer SMTP, so use `--host`,
+A login that ends with a `535` reply is usually one of these. Besides
+OAuth2, your organization's SMTP relay or a sending service works.
+
+### OAuth2 tokens
+
+`SMTPConfig(..., oauth2_token=...)` logs in with an access token (SASL
+XOAUTH2), which Microsoft and Google accept in place of a password. Getting
+the token is up to you, for example with the provider's own library or a
+script your administrator supplies. Pass a function to have it called for
+every connection, so a run longer than the token's life (about an hour)
+renews it:
+
+```python
+from email_merge_tool import SMTPConfig, SMTPTransport
+
+
+def access_token() -> str:
+    return "..."  # call your token library here
+
+
+config = SMTPConfig.from_service("office365", "lab@example.org", oauth2_token=access_token)
+transport = SMTPTransport(config)
+```
+
+The token needs the scope `https://outlook.office.com/SMTP.Send` at Microsoft
+or `https://mail.google.com/` at Google, and must belong to the mailbox given
+as the user name.
+
+### Sending services and relays
+
+For more than a few hundred messages, a sending service or an institutional
+relay gives better deliverability and higher limits. They don't log in with
+your address:
+
+| `--service` | Host | User name | Password |
+| --- | --- | --- | --- |
+| `ses:REGION`, e.g. `ses:eu-west-1` | email-smtp.REGION.amazonaws.com | the user name of your SES *SMTP credentials* | their password (not an AWS access key) |
+| `postmark` | smtp.postmarkapp.com | the server API token | the same token |
+| `mailgun`, `mailgun-eu` | smtp.mailgun.org, smtp.eu.mailgun.org | the domain's SMTP user | its password |
+| `sendgrid` | smtp.sendgrid.net | `apikey` | an API key |
+| `brevo` | smtp-relay.brevo.com | the SMTP login shown under SMTP & API | the SMTP key |
+
+All use port 587 with STARTTLS. Any other server works with `--host`,
 `--port` and `--username`.
 
 A relay that needs no login takes `--no-auth`. If it doesn't offer STARTTLS,
 the run stops before sending anything; on a network you trust, add
 `--security none` (the port then defaults to 25), and the messages travel
 unencrypted.
+
+### TLS
+
+Connections use TLS 1.2 or newer, and the server's certificate and host name
+are always checked. If your organization signs its own certificates, name its
+CA file (`SMTPConfig(..., ca_file="ca.pem")`); it is trusted besides the
+system's authorities.
+
+### DKIM signatures
+
+Gmail, Microsoft 365 and the sending services sign your messages. For a relay
+that doesn't, the transport can sign them itself, with the key whose public
+half your DNS publishes at `SELECTOR._domainkey.DOMAIN`:
+
+```bash
+pip install "email-merge-tool[dkim]"
+```
+
+```python
+from email_merge_tool import DKIMConfig, SMTPConfig, SMTPTransport
+
+relay = SMTPConfig("smtp.example.org", 587, username="lab", password="...")
+transport = SMTPTransport(relay, dkim=DKIMConfig("mail", "example.org", "dkim-private.pem"))
+```
+
+The signature covers the message as it is sent. A relay that changes messages
+afterwards, for example by adding a footer, breaks it. A key that can't be
+used stops the run before anything is sent.
 
 ## Passwords
 
@@ -59,7 +130,8 @@ unencrypted.
   saved in shell history.
 - In Python, fetch the secret from wherever you keep secrets (for example
   `keyring`, or environment variables) and pass it to `SMTPConfig`.
-  `repr(SMTPConfig)` masks the password, so it can't leak into logs.
+  `repr(SMTPConfig)` masks the password, and `Secret("...")` is a password
+  that stays masked wherever it is printed or logged.
 - Never commit passwords, and use a separate app password you can revoke.
 
 ## Rate limiting and failures

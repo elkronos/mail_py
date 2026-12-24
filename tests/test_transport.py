@@ -1,6 +1,8 @@
+import sys
+
 import pytest
 
-from email_merge_tool import PermanentSendError, SMTPConfig, SMTPTransport
+from email_merge_tool import DKIMConfig, EmailMergeError, PermanentSendError, Secret, SMTPConfig, SMTPTransport
 from email_merge_tool.message import build_message
 from email_merge_tool.templates import RenderedMessage as Rendered
 from email_merge_tool.transport import (
@@ -152,3 +154,55 @@ def test_the_note_about_other_recipients_follows_one_mark():
     assert str(_noted(PermanentSendError("Try later."), True)) == (
         "Try later; the other recipients were sent the message"
     )
+
+
+@pytest.mark.parametrize(
+    ("options", "problem"),
+    [
+        ({"host": "smtp example"}, "host must be"),
+        ({"port": 0}, "port must be"),
+        ({"port": "587"}, "port must be"),
+        ({"timeout": 0}, "timeout must be"),
+        ({"oauth2_token": "t"}, "needs username"),
+        ({"oauth2_token": "t", "username": "u", "password": "p"}, "not both"),
+        ({"oauth2_token": "t", "username": "u", "security": "none"}, "unencrypted"),
+        ({"password": Secret("p"), "username": "u", "security": "none"}, "unencrypted"),
+    ],
+)
+def test_smtp_settings_are_checked(options, problem):
+    with pytest.raises(ValueError, match=problem):
+        SMTPConfig(**{"host": "smtp.example.org", "port": 587, **options})
+
+
+def test_retry_settings_are_checked():
+    config = SMTPConfig("smtp.example.org", 587)
+    for options in ({"max_retries": -1}, {"max_retries": 1.5}, {"backoff": float("nan")}, {"data_timeout": 0}):
+        with pytest.raises(ValueError, match=next(iter(options))):
+            SMTPTransport(config, **options)
+
+
+def test_sending_services():
+    ses = SMTPConfig.from_service("ses:eu-west-1", "u", "p", timeout=5)
+    assert (ses.host, ses.port, ses.timeout) == ("email-smtp.eu-west-1.amazonaws.com", 587, 5)
+    assert SMTPConfig.from_service("SendGrid", "apikey", "p").host == "smtp.sendgrid.net"
+    for name, problem in (("ses", "needs its region"), ("ses:evil.example/", "region"), ("nope", "unknown service")):
+        with pytest.raises(ValueError, match=problem):
+            SMTPConfig.from_service(name)
+
+
+def test_a_secret_is_masked():
+    secret = Secret("hunter2")
+    assert "hunter2" not in f"{secret} {secret!r} {[secret]}" and secret.reveal() == "hunter2"
+    assert secret == Secret("hunter2") and secret != Secret("x") and secret != "hunter2" and not Secret("")
+    with pytest.raises(TypeError):
+        Secret(None)
+
+
+def test_dkim_settings(monkeypatch):
+    with pytest.raises(ValueError, match="not a DNS name"):
+        DKIMConfig("mail", "example.org; x", "key.pem")
+    with pytest.raises(EmailMergeError, match="cannot be read"):
+        DKIMConfig("mail", "example.org", "missing.pem").sign(b"From: a@x.org\r\n\r\n")
+    monkeypatch.setitem(sys.modules, "dkim", None)
+    with pytest.raises(EmailMergeError, match=r"email-merge-tool\[dkim\]"):
+        DKIMConfig("mail", "example.org", "key.pem").sign(b"")
