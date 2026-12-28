@@ -108,8 +108,8 @@ that connects with it, a row in the provider table of
 2. In `CHANGELOG.md`, rename `## Unreleased` to `## X.Y.Z - YYYY-MM-DD` and add
    a new, empty `## Unreleased` above it.
 3. Merge to `main` once the `all-green` check passes. The macOS tests are not
-   part of it: they run on Mondays, or from **Actions > macOS > Run workflow**,
-   which is worth doing before a release.
+   part of it: start them from **Actions > macOS > Run workflow**. If GitHub
+   has no macOS runner free, the run is cancelled; start it again later.
 4. Tag and push: `git tag -a vX.Y.Z -m X.Y.Z && git push origin vX.Y.Z`.
 5. Watch the Release workflow. It checks that the tag matches `__version__`
    and the CHANGELOG (with nothing left under `## Unreleased`), builds and tests the wheel, publishes to PyPI once the
