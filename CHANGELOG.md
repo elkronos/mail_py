@@ -3,7 +3,7 @@
 ## Unreleased
 
 ### Changed
-- The macOS tests run only when started by hand, and a new push no longer cancels a run in progress, so GitHub sends no failure emails for runs in which no test failed.
+- No tests run on a schedule. The macOS tests run only when started by hand, and a new push no longer cancels a run in progress, so GitHub sends no failure emails for runs in which no test failed.
 
 ## 0.3.0 - 2026-12-24
 
