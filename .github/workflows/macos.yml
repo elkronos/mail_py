@@ -1,18 +1,13 @@
 name: macOS
 
-# Apart from Tests, so a pull request never waits for a macOS runner: GitHub
-# has few of them, and cancels a job that gets none.
+# Started by hand, before a release. GitHub has few macOS runners and cancels a
+# job that gets none, so a schedule or a pull request would report failures
+# that no test caused.
 on:
-  schedule:
-    - cron: "43 6 * * 1"  # Mondays
-  workflow_dispatch:  # before a release
+  workflow_dispatch:
 
 permissions:
   contents: read
-
-concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
 
 jobs:
   test:
